@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """西交报销助手 · 本地服务（只用标准库 http.server）"""
 import json
 import os
@@ -313,6 +313,63 @@ def link_invoice(conn, inv_id, line_id, reason="", kind="auto"):
     db.log_event(conn, "match", {"invoice": inv["no"], "order": line["order_no"],
                                  "reason": reason, "kind": kind, "done": done, "pay": pay})
     conn.commit()
+
+
+A4_W, A4_H = 595.2756, 841.8898
+
+
+def _text_major_dir(page):
+    """页面文字的主方向（未旋转坐标系）：(1,0) 横排，(0,1) 竖排。"""
+    try:
+        d = page.get_text("dict")
+    except Exception:
+        return None
+    h = v = 0
+    for b in d.get("blocks", []):
+        for line in b.get("lines", []):
+            dx, dy = line.get("dir", (1, 0))
+            if abs(dx) >= abs(dy):
+                h += 1
+            else:
+                v += 1
+    if h + v == 0:
+        return None
+    return (1, 0) if h >= v else (0, 1)
+
+
+def _add_pdf_page(new, src, pno):
+    """把源 PDF 的一页放进合并结果：
+
+    - 文字横着、页面也是竖的 → 原样放
+    - 文字横着、页面是宽的（横幅发票）→ 缩放进竖版 A4，不旋转文字（否则字就竖了）
+    - 文字本来是竖的（侧扫件）→ 转 90° 让它横过来
+    """
+    import fitz
+    page = src[pno]
+    d = _text_major_dir(page)
+    rot = page.rotation
+    if d is not None:
+        dx, dy = d
+        if rot % 180 == 90:          # 页面自带旋转，先把方向换算到显示方向
+            dx, dy = dy, -dx
+        if abs(dy) > abs(dx):        # 显示时是竖的 → 转 -90
+            rot = (rot - 90) % 360
+        elif rot % 360 == 180:       # 倒着的 → 翻正
+            rot = 0
+    try:
+        page.set_rotation(rot)
+    except Exception:
+        pass
+
+    r = page.rect
+    if r.width > r.height + 1:
+        scale = min(A4_W / r.width, A4_H / r.height)
+        w, h = r.width * scale, r.height * scale
+        x, y = (A4_W - w) / 2, (A4_H - h) / 2
+        out = new.new_page(width=A4_W, height=A4_H)
+        out.show_pdf_page(fitz.Rect(x, y, x + w, y + h), src, pno, rotate=0)
+    else:
+        new.insert_pdf(src, from_page=pno, to_page=pno)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -739,11 +796,62 @@ class Handler(BaseHTTPRequestHandler):
                 db.log_event(conn, "order_" + act, {"id": oid})
                 return self._json({"ok": True})
 
-            m = re.match(r"^/api/batches/(.+?)/(step|rollback|upload|status|note|check|uncheck|category|print|remove|pdf)$", path)
+            m = re.match(r"^/api/batches/(.+?)/(step|rollback|upload|status|note|check|uncheck|category|print|remove|pdf|destroy)$", path)
             if m:
                 bid, action = urllib.parse.unquote(m.group(1)), m.group(2)
                 if action == "upload":
                     return self._json(self.upload_batch(conn, bid))
+                if action == "destroy":
+                    b = conn.execute("SELECT * FROM batches WHERE id=?", (bid,)).fetchone()
+                    if not b:
+                        return self._json({"ok": False, "error": "批次不存在"})
+                    invs = conn.execute("SELECT * FROM invoices WHERE batch_id=?", (bid,)).fetchall()
+                    paths = [i["file_path"] for i in invs if i["file_path"]]
+                    for a in conn.execute("SELECT path FROM attachments WHERE batch_id=?", (bid,)):
+                        paths.append(a["path"])
+                    for c in conn.execute("SELECT uploaded FROM batch_checks WHERE batch_id=?", (bid,)):
+                        paths.append(c["uploaded"])
+                    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    trash_dir = os.path.join(db.DIRS["trash"], "%s_删除批次_%s" % (ts, bid))
+                    for p in paths:
+                        if p and os.path.isfile(p):
+                            os.makedirs(trash_dir, exist_ok=True)
+                            try:
+                                shutil.move(p, _uniq_path(os.path.join(trash_dir, os.path.basename(p))))
+                            except Exception:
+                                pass
+                    for base in (db.DIRS["batches"], db.DIRS["backup"], db.DIRS["archive"]):
+                        d = os.path.join(base, bid)
+                        if os.path.isdir(d):
+                            os.makedirs(trash_dir, exist_ok=True)
+                            try:
+                                shutil.move(d, _uniq_path(os.path.join(trash_dir, bid)))
+                            except Exception:
+                                pass
+                    line_ids = {i["order_line_id"] for i in invs if i["order_line_id"]}
+                    conn.execute("DELETE FROM invoices WHERE batch_id=?", (bid,))
+                    conn.execute("DELETE FROM batch_steps WHERE batch_id=?", (bid,))
+                    conn.execute("DELETE FROM batch_checks WHERE batch_id=?", (bid,))
+                    conn.execute("DELETE FROM attachments WHERE batch_id=?", (bid,))
+                    conn.execute("DELETE FROM batches WHERE id=?", (bid,))
+                    for lid in line_ids:
+                        line = conn.execute("SELECT * FROM order_lines WHERE id=?", (lid,)).fetchone()
+                        if not line:
+                            continue
+                        done = invoiced_sum(conn, lid)
+                        if done >= line_match_amount(line) - 0.05:
+                            st = "invoiced"
+                        elif done > 0.05:
+                            st = "partial"
+                        else:
+                            st = "open"
+                        last = conn.execute("SELECT id FROM invoices WHERE order_line_id=? ORDER BY id DESC LIMIT 1",
+                                            (lid,)).fetchone()
+                        conn.execute("UPDATE order_lines SET state=?, invoice_id=? WHERE id=?",
+                                     (st, last["id"] if last else None, lid))
+                    conn.commit()
+                    db.log_event(conn, "destroy_batch", {"batch": bid, "invoices": [i["no"] for i in invs]})
+                    return self._json({"ok": True, "destroyed": len(invs)})
                 if action == "pdf":
                     p = self.latest_batch_pdf(conn, bid)
                     if p:
@@ -1329,17 +1437,8 @@ class Handler(BaseHTTPRequestHandler):
             if f.lower().endswith(".pdf"):
                 try:
                     src = fitz.open(f)
-                    start = new.page_count
-                    new.insert_pdf(src)
-                    # 横版页统一转成竖版，拼出来好打印
                     for pno in range(src.page_count):
-                        r = src[pno].rect
-                        if r.width > r.height + 1:
-                            page = new[start + pno]
-                            if page.rotation % 180 == 0:
-                                page.set_rotation((page.rotation + 90) % 360)   # 顺时针转 90°
-                            else:
-                                page.set_rotation((page.rotation - 90) % 360)   # 本来就被转过，转回来
+                        _add_pdf_page(new, src, pno)
                     src.close()
                 except Exception:
                     continue
@@ -1363,6 +1462,7 @@ class Handler(BaseHTTPRequestHandler):
         db.log_event(conn, "print_merge", {"batch": bid, "files": len(files)})
         conn.commit()
         return out, len(files)
+
 
 
 def _port_alive(port):

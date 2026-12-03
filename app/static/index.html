@@ -806,6 +806,29 @@ function batchCard(b){
   </div>`;
 }
 
+function destroyBatch(id){
+  openModal(`<div class="mh">删除批次 ${esc(id)}</div>
+    <div class="mb"><div style="font-size:12.5px;line-height:1.95">
+      会把这一批的<b>发票、材料、打印件、导出明细</b>全部删掉（文件挪进回收站），
+      <b>不会</b>退回「无法报销」。<br>
+      对应的订单会回到「待开票」。<br>
+      <span class="muted">这一步不能撤销，已到账的批次也会从统计里消失。</span></div></div>
+    <div class="mf"><button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn danger" onclick="doDestroyBatch('${id}')">确认删除</button></div>`);
+}
+async function doDestroyBatch(id){
+  busy('正在删除批次…');
+  try{
+    const r = await api('/api/batches/'+encodeURIComponent(id)+'/destroy',
+      {method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    closeModal();
+    if(!r.ok){ toast(r.error||'删除失败'); return; }
+    S.batch = null; S.curBatch = null;
+    await go('batches');
+    toast('批次已删除（文件在回收站）');
+  } finally { idle(); }
+}
+
 async function submitFromCard(id, ev){
   if(ev) ev.stopPropagation();
   busy('正在标记投递…');
@@ -861,6 +884,7 @@ function vBatch(){
     <button class="btn" onclick="viewBatchPdf('${b.id}')">查看打印件</button>
     <button class="btn" onclick="exportBatchXlsx('${b.id}')">导出明细</button>
     <button class="btn" onclick="editNote()">改备注</button>
+    <button class="btn danger" onclick="destroyBatch('${b.id}')">删除批次</button>
     ${b.status==='已到账'?'<span class="chip c-green">已结案 · 只读</span>'
       :`<button class="btn primary" onclick="printBatch('${b.id}')">打印材料</button>`}
   </div>

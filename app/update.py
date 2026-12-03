@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """检查 GitHub Releases、下载新版、交给 _updater.py 替换重启。"""
 import json
 import os
@@ -9,7 +9,7 @@ import sys
 import time
 import urllib.request
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 GITHUB_API = "https://api.github.com/repos/%s/releases/latest"
 UA = {"User-Agent": "xjtu-reimburse-helper", "Accept": "application/vnd.github+json"}
 
@@ -141,3 +141,4 @@ def spawn_updater(app_root, port):
     subprocess.Popen([exe, dst, str(os.getpid()), app_root, str(port)],
                      cwd=app_root, close_fds=True, creationflags=flags,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
