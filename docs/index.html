@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YKL 西交报销助手 · 本地报销小工具</title>
+<meta name="description" content="课题组材料采购报销工具：订单导入、发票解析、自动对账、批次管理、一键打印。纯本地运行，数据不上传。">
+<link rel="icon" type="image/png" href="assets/icon.png">
+<style>
+  :root{--bg:#f6f7f9;--panel:#fff;--text:#1a1f29;--muted:#6b7280;--line:#e5e7eb;
+        --primary:#2f6fed;--primary-soft:#eaf1ff;--green:#12a150;--shadow:0 10px 30px rgba(17,24,39,.06)}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font:15px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  a{color:var(--primary);text-decoration:none}
+  .wrap{max-width:1040px;margin:0 auto;padding:0 24px}
+  header{position:sticky;top:0;z-index:10;background:rgba(246,247,249,.85);backdrop-filter:blur(10px);
+         border-bottom:1px solid var(--line)}
+  header .wrap{display:flex;align-items:center;gap:12px;height:62px}
+  header img{width:30px;height:30px;border-radius:8px}
+  header b{font-size:15px}
+  header nav{margin-left:auto;display:flex;gap:22px;font-size:13.5px}
+  header nav a{color:var(--muted)}
+  header nav a:hover{color:var(--text)}
+  .hero{padding:72px 0 48px;display:grid;grid-template-columns:1.15fr .85fr;gap:48px;align-items:center}
+  .badge{display:inline-flex;align-items:center;gap:6px;background:var(--primary-soft);color:var(--primary);
+         font-size:12.5px;padding:5px 12px;border-radius:999px;margin-bottom:18px}
+  h1{font-size:40px;line-height:1.25;margin:0 0 16px;letter-spacing:-.5px}
+  .lead{font-size:16px;color:var(--muted);margin:0 0 28px;max-width:520px}
+  .btns{display:flex;gap:12px;flex-wrap:wrap}
+  .btn{display:inline-flex;align-items:center;gap:8px;padding:11px 20px;border-radius:10px;font-size:14px;
+       border:1px solid var(--line);background:var(--panel);color:var(--text);transition:.15s}
+  .btn:hover{transform:translateY(-1px);box-shadow:var(--shadow)}
+  .btn.primary{background:var(--primary);border-color:var(--primary);color:#fff}
+  .shot{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:10px;box-shadow:var(--shadow)}
+  .shot img{width:100%;display:block;border-radius:10px}
+  .shot .cap{font-size:12px;color:var(--muted);text-align:center;padding:8px 0 2px}
+  section{padding:56px 0}
+  h2{font-size:24px;margin:0 0 8px}
+  .sub{color:var(--muted);margin:0 0 30px}
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px}
+  .card .ico{font-size:20px;margin-bottom:8px}
+  .card b{display:block;font-size:14.5px;margin-bottom:6px}
+  .card p{margin:0;font-size:13px;color:var(--muted);line-height:1.7}
+  .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;counter-reset:s}
+  .step{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px;position:relative}
+  .step:before{counter-increment:s;content:counter(s);position:absolute;top:-12px;left:20px;width:24px;height:24px;
+    border-radius:50%;background:var(--primary);color:#fff;font-size:12px;display:grid;place-items:center}
+  .step b{display:block;margin:6px 0 6px;font-size:14.5px}
+  .step p{margin:0;font-size:13px;color:var(--muted)}
+  pre{background:#0f172a;color:#e5e7eb;border-radius:10px;padding:16px 18px;overflow:auto;font-size:13px;line-height:1.6}
+  code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+  .note{background:var(--primary-soft);border:1px solid #cfe0ff;border-radius:12px;padding:16px 20px;font-size:13.5px;color:#1e3a8a}
+  footer{border-top:1px solid var(--line);padding:28px 0;color:var(--muted);font-size:12.5px}
+  footer .wrap{display:flex;gap:16px;flex-wrap:wrap}
+  footer .sp{margin-left:auto}
+  @media (max-width:860px){
+    .hero{grid-template-columns:1fr;gap:32px;padding-top:44px}
+    h1{font-size:30px}
+    .grid,.steps{grid-template-columns:1fr}
+    header nav{display:none}
+  }
+</style>
+</head>
+<body>
+
+<header><div class="wrap">
+  <img src="assets/icon.png" alt="logo">
+  <b>YKL 西交报销助手</b>
+  <nav>
+    <a href="#features">功能</a>
+    <a href="#install">安装</a>
+    <a href="#faq">说明</a>
+    <!-- 把下面的 YOUR_GITHUB 换成你的 GitHub 用户名 -->
+    <a href="https://github.com/YOUR_GITHUB/xjtu-reimburse-helper">GitHub</a>
+  </nav>
+</div></header>
+
+<div class="wrap">
+  <div class="hero">
+    <div>
+      <div class="badge">● 纯本地运行 · 数据不上传</div>
+      <h1>课题组采购报销<br>一个网页搞定</h1>
+      <p class="lead">导入淘宝 / 京东订单，收发票，自动对账，按学校流程准备材料，一键拼成打印 PDF。不用再对着 Excel 手动核对。</p>
+      <div class="btns">
+        <!-- 发布后把这里指向 Releases 页面 -->
+        <a class="btn primary" href="https://github.com/YOUR_GITHUB/xjtu-reimburse-helper/releases">下载最新版</a>
+        <a class="btn" href="https://github.com/YOUR_GITHUB/xjtu-reimburse-helper">查看源码</a>
+      </div>
+    </div>
+    <div class="shot">
+      <img src="assets/rules.png" alt="报销流程图">
+      <div class="cap">内置的报销流程判断：低耐值 / 高值材料 / 固定资产</div>
+    </div>
+  </div>
+</div>
+
+<section id="features"><div class="wrap">
+  <h2>主要功能</h2>
+  <p class="sub">从下单到到账，每一步都有对应的页面。</p>
+  <div class="grid">
+    <div class="card"><div class="ico">📥</div><b>订单导入</b><p>淘宝 / 京东导出 xlsx 直接拖进来，同一订单多个商品自动合并，记录导入批次。</p></div>
+    <div class="card"><div class="ico">🧾</div><b>发票解析</b><p>读取电子发票 PDF，自动改名成「商家简称_金额.pdf」，重复发票直接进回收站。</p></div>
+    <div class="card"><div class="ico">🔗</div><b>自动对账</b><p>按订单号、发票款项、商家+金额依次匹配；拿不准的只给建议，不会乱挂。</p></div>
+    <div class="card"><div class="ico">📎</div><b>材料清单</b><p>按学校流程自动判断低耐值 / 高值材料 / 固定资产，列出必交材料并粗略校验。</p></div>
+    <div class="card"><div class="ico">🖨️</div><b>一键打印</b><p>审批表、报销单、发票、附件按顺序拼成一个 PDF，横版页自动转竖版。</p></div>
+    <div class="card"><div class="ico">📊</div><b>批次与统计</b><p>看板推进状态，到账自动归档；无法报销可写原因，回收站 90 天自动清理。</p></div>
+  </div>
+</div></section>
+
+<section id="install"><div class="wrap">
+  <h2>安装与启动</h2>
+  <p class="sub">需要 Windows 10/11 与 Python 3.10 及以上。</p>
+  <div class="steps">
+    <div class="step"><b>下载</b><p>从 Releases 下载最新压缩包，解压到任意目录。</p></div>
+    <div class="step"><b>装依赖</b><p>在解压目录打开终端，执行下面的命令。</p></div>
+    <div class="step"><b>双击启动</b><p>运行 <code>启动.vbs</code>，浏览器会自动打开。</p></div>
+  </div>
+  <pre><code>pip install -r requirements.txt
+
+# 也可以从源码运行
+python app/server.py</code></pre>
+  <div class="note">程序只监听 <code>127.0.0.1:8765</code>，不会对外网开放；关掉网页约 10 秒后自动退出。数据都在程序目录的 <code>工作区/</code> 里，备份直接复制 <code>工作区/08_数据/data.db</code>。</div>
+</div></section>
+
+<section id="faq"><div class="wrap">
+  <h2>说明</h2>
+  <div class="grid" style="grid-template-columns:repeat(2,1fr)">
+    <div class="card"><b>为什么不能在线使用？</b><p>工具要读写你电脑上的发票 PDF、生成批次目录，所以只能本地运行。这个页面只是介绍页。</p></div>
+    <div class="card"><b>发票信息填谁的？</b><p>默认是学校抬头与税号，电话和邮箱是占位符，在程序里「设置 → 开票信息」改成自己的即可。</p></div>
+    <div class="card"><b>数据会丢吗？</b><p>所有操作都会落到 SQLite 和文件目录里；清空也只是移到「回收站」，保留 90 天。</p></div>
+    <div class="card"><b>可以改吗？</b><p>可以，MIT 许可证，随意修改和分发，保留版权声明即可。</p></div>
+  </div>
+</div></section>
+
+<footer><div class="wrap">
+  <span>© 2026 YKL · MIT License</span>
+  <span class="sp">报销辅助软件 · 非官方工具，仅供参考</span>
+</div></footer>
+
+</body>
+</html>

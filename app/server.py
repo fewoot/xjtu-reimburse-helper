@@ -1,0 +1,1453 @@
+# -*- coding: utf-8 -*-
+"""西交报销助手 · 本地服务（只用标准库 http.server）"""
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import db
+import excelio
+import parser as invoice_parser
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(APP_DIR, "static")
+PORT = int(os.environ.get("REIMB_PORT", "8765"))
+
+# 页面还活着的证据：心跳 + 「要走了」的倒计时
+_LOCK = threading.Lock()
+LAST_BEAT = {"t": None}
+BYE_AT = {"t": None}
+# 用 monotonic 计时：电脑睡眠的时间不算进去，醒来不会误判成「页面没了」
+BEAT_TIMEOUT = int(os.environ.get("REIMB_BEAT_TIMEOUT", "1800"))  # 秒；浏览器后台会降频甚至冻结，留足余量
+BYE_DELAY = int(os.environ.get("REIMB_BYE_DELAY", "10"))          # 关页面后等这么久，给刷新留时间
+
+
+def watchdog(srv):
+    last_beat = None
+    while True:
+        time.sleep(2)
+        now = time.monotonic()
+        with _LOCK:
+            bye = BYE_AT["t"]
+            beat = LAST_BEAT["t"]
+        if beat != last_beat:
+            last_beat = beat
+        if bye and now >= bye:
+            print("页面已关闭，程序自动退出。")
+            srv.shutdown()
+            return
+        if beat and now - beat > BEAT_TIMEOUT:
+            print("页面已经 %d 分钟没响应，程序自动退出。" % (BEAT_TIMEOUT // 60))
+            srv.shutdown()
+            return
+
+MIME = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8", ".png": "image/png", ".jpg": "image/jpeg",
+        ".svg": "image/svg+xml", ".ico": "image/x-icon", ".pdf": "application/pdf"}
+
+
+def _safe_name(name, default="file"):
+    name = os.path.basename(name or default)
+    name = re.sub(r'[\\/:*?"<>|]', "_", name).strip()
+    return name or default
+
+
+def _uniq_path(path):
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    i = 1
+    while True:
+        p = "%s(%d)%s" % (base, i, ext)
+        if not os.path.exists(p):
+            return p
+        i += 1
+
+
+def move_file(src, dst_dir, conn=None, record=None, newname=None):
+    """复制 → 校验大小 → 删源，返回新路径。newname 可以顺便改名。"""
+    os.makedirs(dst_dir, exist_ok=True)
+    dst = _uniq_path(os.path.join(dst_dir, _safe_name(newname or os.path.basename(src))))
+    shutil.copy2(src, dst)
+    if os.path.getsize(src) != os.path.getsize(dst):
+        raise IOError("复制后大小不一致：%s" % src)
+    if os.path.abspath(src) != os.path.abspath(dst):
+        os.remove(src)
+    if record is not None:
+        record.append([src, dst])
+    return dst
+
+
+def short_name(name, limit=6):
+    """商家名字取个简称：去掉公司/店这类后缀，太长就截断。"""
+    s = (name or "").strip()
+    for suf in ("股份有限公司", "有限责任公司", "有限公司", "旗舰店", "专营店", "专卖店",
+                "工厂店", "公司", "店铺", "店"):
+        if s.endswith(suf) and len(s) > len(suf):
+            s = s[:-len(suf)]
+            break
+    s = s.strip(" （）()·-—")
+    if not s:
+        s = "发票"
+    return s[:limit]
+
+
+def invoice_file_name(info):
+    """发票文件名：商家简称_价税合计.pdf"""
+    amt = "%.2f" % (info.get("total") or 0)
+    return "%s_%s.pdf" % (short_name(info.get("seller")), amt)
+
+
+MATERIAL_RULES = {
+    "approval_low": (["低值耐用品", "入库/出库登记单", "入库登记单", "记账单编号"], "低耐值审批表（材料入库登记单）"),
+    "approval_high": (["高值材料审批表"], "高值材料审批表"),
+    "fixed_sheet": (["固定资产建账报销凭证", "固定资产", "报销凭证"], "固定资产集成报销单"),
+    "asset": (["西安交通大学报销单", "预约单号"], "报销单"),
+    "invoice_audit": (["发票", "审核"], "官方发票审核单"),
+    "contract": (["合同"], "采购合同"),
+}
+
+
+def validate_material(path, key):
+    """粗略看一眼上传的文件像不像它该是的东西。只提示，不拦。"""
+    rules = MATERIAL_RULES.get(key)
+    if not rules:
+        return True, ""
+    words, name = rules
+    if path.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
+        return True, "图片没法核对内容，记得自己看一眼是不是对的那张。"
+    try:
+        import fitz
+        doc = fitz.open(path)
+        text = ""
+        for i in range(min(doc.page_count, 2)):
+            text += doc[i].get_text("text")
+        doc.close()
+    except Exception:
+        return True, ""
+    if len(text.strip()) < 10:
+        return True, "这个文件读不出文字（可能是扫描件），没法帮你核对，记得自己看一眼。"
+    if any(w in text for w in words):
+        return True, ""
+    return False, "看着不太像「%s」，你确认一下是不是传错了？" % name
+
+
+def build_checks(rows, inv_total, category=""):
+    """按学校的材料报销流程（思维导图）生成本批要交的材料清单。"""
+    checks = []
+    units = []
+    for r in rows:
+        qty = r["qty"] or 1
+        total = r["total"] or 0
+        units.append((total / qty, qty, total))
+    is_asset_std = any(u >= 1000 or (500 <= u < 1000 and q > 20) for u, q, _ in units)
+    is_low = any(t >= 500 for _, _, t in units)
+
+    if is_asset_std:
+        if category == "material":
+            checks += [
+                {"key": "approval_low", "label": "低耐值审批表（材料入库登记单）",
+                 "hint": "高值材料也要先办低值耐用品入库"},
+                {"key": "approval_high", "label": "高值材料审批表",
+                 "hint": "达到固定资产金额但属于材料，必须走高值材料审批；两张表都要交"},
+            ]
+        else:
+            if inv_total >= 50000:
+                checks.append({"key": "contract", "label": "采购合同",
+                               "hint": "单批 ≥ 5 万元，要合同"})
+            checks += [
+                {"key": "asset_pic", "label": "资产图片", "hint": "设备照片，固定资产建账要用"},
+                {"key": "fixed_sheet", "label": "固定资产审核 + 报销集成单据",
+                 "hint": "资产处出具的集成单据，缺了财务不收；这份单据已经包含报销单，后面不用再传"},
+            ]
+    elif is_low:
+        checks.append({"key": "approval_low", "label": "低耐值审批表（材料入库登记单）",
+                       "hint": "走了低耐值就必须交这张表；如果达到高值标准，还要再加一张高值材料审批表"})
+
+    if inv_total >= 10000:
+        checks.append({"key": "invoice_audit", "label": "官方发票审核单",
+                       "hint": "单批 ≥ 1 万元（或发票没过学校系统），要官方审核单", "stage": "submit"})
+    return checks
+
+
+def _move_to_unreimb(conn, inv):
+    """把不报的发票挪到 06_无法报销，路径跟着更新。"""
+    if inv["file_path"] and os.path.isfile(inv["file_path"]):
+        month = (inv["date"] or "")[:7] or "未分类"
+        try:
+            p = move_file(inv["file_path"], os.path.join(db.DIRS["unreimb"], month))
+            conn.execute("UPDATE invoices SET file_path=? WHERE id=?", (p, inv["id"]))
+        except Exception:
+            pass
+
+
+def invoiced_sum(conn, line_id):
+    """这一行订单已经开过多少发票（可能一单多票）。"""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(total),0) s FROM invoices WHERE order_line_id=? AND state IN ('matched','batched')",
+        (line_id,)).fetchone()
+    return round(row["s"], 2)
+
+
+def line_pay(line):
+    """实际支出 = 平台实付 + 运费 + 补差 + 为多开发票另付的税差。"""
+    try:
+        diff = line["tax_diff"] or 0
+    except (KeyError, IndexError):
+        diff = 0
+    return round((line["paid"] or 0) + (line["freight"] or 0) + (line["adj"] or 0) + diff, 2)
+
+
+def line_match_amount(line):
+    """和发票对金额时用哪个数：优先你填的「发票款项」，没填就用实付。"""
+    try:
+        v = line["invoice_amount"]
+    except (KeyError, IndexError):
+        v = None
+    if v and v > 0:
+        return round(v, 2)
+    return line_pay(line)
+
+
+def suggest_match(conn, inv):
+    """给发票找订单行，返回 (order_line_id, 原因, 是否高置信)。
+
+    支持「一单多票」：只看还没开满的订单行，比的是"还差多少"。
+    """
+    total = inv["total"] or 0
+    rows = conn.execute("SELECT * FROM order_lines WHERE state IN ('open','partial')").fetchall()
+    cands = []
+    for r in rows:
+        done = invoiced_sum(conn, r["id"])
+        remain = round(line_match_amount(r) - done, 2)
+        if remain > 0.05:
+            cands.append((r, remain, done))
+
+    if inv["order_no_hint"]:
+        hit = [(r, rem, d) for r, rem, d in cands if r["order_no"] == inv["order_no_hint"]]
+        if hit:
+            hit.sort(key=lambda x: abs(x[1] - total))
+            return hit[0][0]["id"], "发票备注里写着订单号", True
+
+    # 1) 先看你填的「发票款项」（还没开过票的才算数，避免重复挂）
+    for r, rem, done in cands:
+        if r["invoice_amount"] and done <= 0.05 and abs((r["invoice_amount"] or 0) - total) <= 0.05:
+            return r["id"], "对上了你填的发票款项", True
+
+    seller = (inv["seller"] or "").strip()
+    same = []
+    if seller:
+        for r, rem, done in cands:
+            shop = (r["shop"] or "").strip()
+            if shop and (shop in seller or seller in shop or shop[:4] == seller[:4]):
+                same.append((r, rem, done))
+    for r, rem, done in same:
+        if abs(rem - total) <= 0.05:
+            return r["id"], "销售方和金额都对得上" + ("（补开剩余）" if done > 0.05 else ""), True
+    for r, rem, done in same:
+        if total <= rem + 0.05:
+            return r["id"], "商家一致，发票金额 ≥ 还差 %.2f" % rem, False
+
+    # 2) 没填发票款项的（或没对上），退回到按实付金额找；
+    #    只对「还没开过票」的订单生效，否则容易把别家的票挂到已开了一部分的单上
+    for r, rem, done in cands:
+        if done > 0.05:
+            continue
+        if abs(line_pay(r) - total) <= 0.05:
+            return r["id"], "按实付金额对得上", False
+
+    for r, rem, done in cands:
+        if done > 0.05:
+            continue
+        if abs(rem - total) <= 0.05:
+            return r["id"], "只有金额一致", False
+    return None, "", False
+
+
+def auto_match(conn, inv):
+    line_id, reason, high = suggest_match(conn, inv)
+    return (line_id, reason) if high else (None, reason)
+
+
+def link_invoice(conn, inv_id, line_id, reason="", kind="auto"):
+    inv = conn.execute("SELECT * FROM invoices WHERE id=?", (inv_id,)).fetchone()
+    line = conn.execute("SELECT * FROM order_lines WHERE id=?", (line_id,)).fetchone()
+    if not inv or not line:
+        raise ValueError("发票或订单行不存在")
+    # 文件挪到「已匹配」子目录
+    newp = inv["file_path"]
+    if inv["file_path"] and os.path.isfile(inv["file_path"]):
+        month = (inv["date"] or "")[:7] or "未分类"
+        target = os.path.join(db.DIRS["library_matched"], month)
+        if os.path.abspath(os.path.dirname(inv["file_path"])) != os.path.abspath(target):
+            try:
+                newp = move_file(inv["file_path"], target)
+            except Exception:
+                newp = inv["file_path"]
+    conn.execute("UPDATE invoices SET state='matched', order_line_id=?, match_reason=?, match_type=?,"
+                 " file_path=? WHERE id=?", (line_id, reason, kind, newp, inv_id))
+    done = invoiced_sum(conn, line_id)
+    pay = line_match_amount(line)
+    state = "invoiced" if done >= pay - 0.05 else "partial"
+    conn.execute("UPDATE order_lines SET invoice_id=?, state=? WHERE id=?", (inv_id, state, line_id))
+    db.log_event(conn, "match", {"invoice": inv["no"], "order": line["order_no"],
+                                 "reason": reason, "kind": kind, "done": done, "pay": pay})
+    conn.commit()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "XJTUReimb/0.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # ─────────── 基础 ───────────
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False, default=str))
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+
+    def _payload(self):
+        raw = self._body()
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            return {}
+
+    def _query(self):
+        return urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+
+    # ─────────── 路由 ───────────
+    def do_GET(self):
+        try:
+            path = urllib.parse.urlparse(self.path).path
+            if path.startswith("/api/"):
+                return self.api_get(path)
+            return self.static(path)
+        except Exception:
+            traceback.print_exc()
+            self._json({"ok": False, "error": traceback.format_exc().splitlines()[-1]}, 500)
+
+    def do_POST(self):
+        try:
+            path = urllib.parse.urlparse(self.path).path
+            return self.api_post(path)
+        except Exception:
+            traceback.print_exc()
+            self._json({"ok": False, "error": traceback.format_exc().splitlines()[-1]}, 500)
+
+    def static(self, path):
+        if path in ("/", ""):
+            path = "/index.html"
+        fp = os.path.normpath(os.path.join(STATIC_DIR, path.lstrip("/")))
+        if not fp.startswith(STATIC_DIR) or not os.path.isfile(fp):
+            return self._send(404, "not found", "text/plain; charset=utf-8")
+        ext = os.path.splitext(fp)[1].lower()
+        with open(fp, "rb") as f:
+            data = f.read()
+        self._send(200, data, MIME.get(ext, "application/octet-stream"))
+
+    # ─────────── GET API ───────────
+    def api_get(self, path):
+        conn = db.connect()
+        try:
+            if path == "/api/state":
+                return self._json(self.state(conn))
+            if path == "/api/orders":
+                q = self._query()
+                flt = (q.get("filter") or ["open"])[0]
+                where = "WHERE l.state IN ('open','partial')" if flt == "open" else ""
+                if flt == "nobill":
+                    where = "WHERE l.state='nobill'"
+                rows = conn.execute(
+                    "SELECT l.*, i.no AS inv_no FROM order_lines l LEFT JOIN invoices i ON i.id=l.invoice_id "
+                    + where + " ORDER BY l.id DESC").fetchall()
+                items = []
+                for r in rows:
+                    d = dict(r)
+                    d["invoiced"] = invoiced_sum(conn, r["id"])
+                    d["remain"] = round(line_pay(r) - d["invoiced"], 2)
+                    items.append(d)
+                return self._json({"ok": True, "items": items})
+            if path == "/api/invoices":
+                q = self._query()
+                flt = (q.get("filter") or ["active"])[0]
+                if flt == "inbox":
+                    where = "WHERE i.state IN ('new','matched')"
+                elif flt == "matched":
+                    where = "WHERE i.state='matched'"
+                elif flt == "all":
+                    where = "WHERE 1=1"
+                else:
+                    where = "WHERE i.state NOT IN ('void')"
+                rows = conn.execute(
+                    "SELECT i.*, l.order_no AS order_no, l.shop AS order_shop, l.item AS order_item, "
+                    "l.spec AS order_spec, l.order_time AS order_time, l.link AS order_link, "
+                    "l.note AS order_note, l.paid AS order_paid, l.freight AS order_freight, "
+                    "l.adj AS order_adj, l.paid+l.freight+l.adj+COALESCE(l.tax_diff,0) AS order_pay, "
+                    "l.qty AS order_qty, l.unit_price AS order_unit, l.invoice_amount AS order_invoice_amount, "
+                    "l.tax_diff AS order_tax_diff, l.import_batch AS order_import_batch, "
+                    "l.order_status AS order_status, l.platform AS order_platform "
+                    "FROM invoices i LEFT JOIN order_lines l ON l.id=i.order_line_id "
+                    + where + " ORDER BY i.id DESC").fetchall()
+                items = []
+                for r in rows:
+                    d = dict(r)
+                    if d["state"] == "new":
+                        lid, why, high = suggest_match(conn, r)
+                        if lid:
+                            line = conn.execute("SELECT * FROM order_lines WHERE id=?", (lid,)).fetchone()
+                            if line:
+                                d["suggest_line_id"] = lid
+                                d["suggest_order_no"] = line["order_no"]
+                                d["suggest_shop"] = line["shop"]
+                                d["suggest_item"] = line["item"]
+                                d["suggest_pay"] = round((line["paid"] or 0) + (line["freight"] or 0) + (line["adj"] or 0), 2)
+                                d["suggest_reason"] = why
+                    items.append(d)
+                return self._json({"ok": True, "items": items})
+            if path == "/api/batches":
+                rows = conn.execute("SELECT * FROM batches ORDER BY date DESC, id DESC").fetchall()
+                return self._json({"ok": True, "items": [db.batch_dict(conn, r) for r in rows]})
+            if path.startswith("/api/batches/"):
+                bid = urllib.parse.unquote(path.split("/api/batches/")[1])
+                row = conn.execute("SELECT * FROM batches WHERE id=?", (bid,)).fetchone()
+                if not row:
+                    return self._json({"ok": False, "error": "批次不存在"}, 404)
+                b = db.batch_dict(conn, row)
+                b["invoices"] = [dict(r) for r in conn.execute(
+                    "SELECT i.*, l.order_no AS order_no, l.shop AS order_shop, l.item AS order_item, "
+                    "l.spec AS order_spec, l.order_time AS order_time, l.link AS order_link, "
+                    "l.note AS order_note, l.paid AS order_paid, l.freight AS order_freight, "
+                    "l.adj AS order_adj, l.paid+l.freight+l.adj+COALESCE(l.tax_diff,0) AS order_pay, "
+                    "l.qty AS order_qty, l.unit_price AS order_unit, l.invoice_amount AS order_invoice_amount, "
+                    "l.tax_diff AS order_tax_diff, l.import_batch AS order_import_batch, "
+                    "l.order_status AS order_status, l.platform AS order_platform "
+                    "FROM invoices i LEFT JOIN order_lines l ON l.id=i.order_line_id "
+                    "WHERE i.batch_id=? ORDER BY i.id", (bid,))]
+                return self._json({"ok": True, "batch": b})
+            if path == "/api/stats":
+                rows = conn.execute(
+                    "SELECT i.*, b.pay AS batch_pay, b.arrived_at, b.date AS batch_date, "
+                    "l.paid+l.freight+l.adj+COALESCE(l.tax_diff,0) AS order_pay, l.shop AS order_shop, l.item AS order_item, "
+                    "l.spec AS order_spec, l.order_time AS order_time, l.link AS order_link, "
+                    "l.note AS order_note, l.paid AS order_paid, l.freight AS order_freight, l.adj AS order_adj, "
+                    "l.order_no AS order_no, l.qty AS order_qty, l.invoice_amount AS order_invoice_amount, "
+                    "l.tax_diff AS order_tax_diff, l.import_batch AS order_import_batch "
+                    "FROM invoices i JOIN batches b ON b.id=i.batch_id "
+                    "LEFT JOIN order_lines l ON l.id=i.order_line_id "
+                    "WHERE b.status='已到账' ORDER BY b.arrived_at DESC, i.id").fetchall()
+                items = [dict(r) for r in rows]
+                pay = round(sum((r["total"] or 0) for r in items), 2)
+                return self._json({"ok": True, "items": items, "total": pay})
+            if path == "/api/settings":
+                return self._json({"ok": True, "settings": db.get_settings(conn)})
+            if path == "/api/file":
+                target = os.path.abspath((self._query().get("path") or [""])[0])
+                root = os.path.abspath(db.ROOT)
+                if not (target.startswith(root) and os.path.isfile(target)):
+                    # 文件被挪过/改过名：按文件名在整个工作区里再找一次
+                    base = os.path.basename(target)
+                    found = None
+                    for r, _, fs in os.walk(db.WORK):
+                        if base in fs:
+                            found = os.path.join(r, base)
+                            break
+                    target = found or target
+                if not (target.startswith(root) and os.path.isfile(target)):
+                    return self._json({"ok": False, "error": "文件不存在（可能被移动或改过名）"}, 404)
+                ext = os.path.splitext(target)[1].lower()
+                with open(target, "rb") as f:
+                    data = f.read()
+                return self._send(200, data, MIME.get(ext, "application/octet-stream"))
+            return self._json({"ok": False, "error": "not found"}, 404)
+        finally:
+            conn.close()
+
+    def state(self, conn):
+        counts = {}
+        counts["orders"] = conn.execute(
+            "SELECT COUNT(*) c FROM order_lines WHERE state IN ('open','partial')").fetchone()["c"]
+        counts["inbox"] = conn.execute(
+            "SELECT COUNT(*) c FROM invoices WHERE state IN ('new','matched')").fetchone()["c"]
+        counts["matched"] = conn.execute(
+            "SELECT COUNT(*) c FROM invoices WHERE state='matched'").fetchone()["c"]
+        counts["batches"] = conn.execute("SELECT COUNT(*) c FROM batches WHERE status!='已到账'").fetchone()["c"]
+        counts["unreimb"] = conn.execute("SELECT COUNT(*) c FROM invoices WHERE state='dropped'").fetchone()["c"]
+        money = conn.execute(
+            "SELECT COALESCE(SUM(total),0) s FROM invoices WHERE batch_id IN "
+            "(SELECT id FROM batches WHERE status='已到账')").fetchone()["s"]
+        paid = conn.execute(
+            "SELECT COALESCE(SUM(pay),0) s FROM batches WHERE status='已到账'").fetchone()["s"]
+        count = conn.execute("SELECT COUNT(*) c FROM batches WHERE status='已到账'").fetchone()["c"]
+        return {"ok": True, "counts": counts, "arrived_total": round(money, 2),
+                "arrived_pay": round(paid, 2), "arrived_count": count,
+                "settings": db.get_settings(conn), "root": db.ROOT, "work": db.WORK,
+                "dirs": db.DIRS}
+
+    # ─────────── POST API ───────────
+    def api_post(self, path):
+        conn = db.connect()
+        try:
+            if path == "/api/orders/import":
+                name = urllib.parse.unquote(self.headers.get("X-Filename") or "orders.xlsx")
+                raw = self._body()
+                tmp = _uniq_path(os.path.join(db.DIRS["tmp"], _safe_name(name)))
+                with open(tmp, "wb") as f:
+                    f.write(raw)
+                stat = excelio.import_orders(conn, tmp)
+                os.remove(tmp)
+                return self._json({"ok": True, "stat": stat})
+
+            if path == "/api/invoices/upload":
+                name = _safe_name(urllib.parse.unquote(self.headers.get("X-Filename") or "invoice.pdf"))
+                raw = self._body()
+                dst = _uniq_path(os.path.join(db.DIRS["inbox"], name))
+                with open(dst, "wb") as f:
+                    f.write(raw)
+                return self._json({"ok": True, "saved": dst})
+
+            if path == "/api/invoices/scan":
+                return self._json(self.scan_inbox(conn))
+
+            m = re.match(r"^/api/invoices/(\d+)/reparse$", path)
+            if m:
+                inv_id = int(m.group(1))
+                inv = conn.execute("SELECT * FROM invoices WHERE id=?", (inv_id,)).fetchone()
+                if not inv or not inv["file_path"] or not os.path.isfile(inv["file_path"]):
+                    return self._json({"ok": False, "error": "找不到发票原件"})
+                info = invoice_parser.parse_invoice_pdf(inv["file_path"])
+                conn.execute(
+                    "UPDATE invoices SET no=?,date=?,buyer=?,buyer_tax=?,seller=?,seller_tax=?,item=?,qty=?,"
+                    "amount=?,tax=?,total=?,flow=?,raw=? WHERE id=?",
+                    (info["no"], info["date"], info["buyer"], info["buyer_tax"], info["seller"],
+                     info["seller_tax"], info["item"], info["qty"], info["amount"], info["tax"],
+                     info["total"], info["flow"], json.dumps(info, ensure_ascii=False), inv_id))
+                if inv["batch_id"]:
+                    self.recalc_batch(conn, inv["batch_id"])
+                conn.commit()
+                db.log_event(conn, "reparse", {"invoice": info["no"], "total": info["total"]})
+                return self._json({"ok": True, "total": info["total"], "amount": info["amount"],
+                                   "tax": info["tax"], "qty": info["qty"]})
+
+            m = re.match(r"^/api/invoices/(\d+)/(match|drop|void|restore|nolink|delete|note)$", path)
+            if m:
+                inv_id, action = int(m.group(1)), m.group(2)
+                data = self._payload()
+                if action == "note":
+                    conn.execute("UPDATE invoices SET note=? WHERE id=?", ((data.get("note") or "").strip(), inv_id))
+                    conn.commit()
+                    return self._json({"ok": True})
+                if action == "delete":
+                    inv = conn.execute("SELECT * FROM invoices WHERE id=?", (inv_id,)).fetchone()
+                    if not inv:
+                        return self._json({"ok": False, "error": "发票不存在"})
+                    line_id = inv["order_line_id"]
+                    if inv["file_path"] and os.path.isfile(inv["file_path"]):
+                        d = os.path.join(db.DIRS["trash"], "删除发票_%s" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+                        os.makedirs(d, exist_ok=True)
+                        try:
+                            shutil.move(inv["file_path"], _uniq_path(os.path.join(d, os.path.basename(inv["file_path"]))))
+                        except Exception:
+                            pass
+                    conn.execute("DELETE FROM invoices WHERE id=?", (inv_id,))
+                    if line_id:
+                        line = conn.execute("SELECT * FROM order_lines WHERE id=?", (line_id,)).fetchone()
+                        if line:
+                            done = invoiced_sum(conn, line_id)
+                            if done >= line_match_amount(line) - 0.05:
+                                state = "invoiced"
+                            elif done > 0.05:
+                                state = "partial"
+                            else:
+                                state = "open"
+                            last = conn.execute("SELECT id FROM invoices WHERE order_line_id=? ORDER BY id DESC LIMIT 1",
+                                                (line_id,)).fetchone()
+                            conn.execute("UPDATE order_lines SET state=?, invoice_id=? WHERE id=?",
+                                         (state, last["id"] if last else None, line_id))
+                    conn.commit()
+                    db.log_event(conn, "delete_invoice", {"no": inv["no"]})
+                    return self._json({"ok": True})
+                if action == "nolink":
+                    conn.execute("UPDATE invoices SET state='matched', order_line_id=NULL,"
+                                 " match_reason='手动无需匹配', match_type='manual' WHERE id=?", (inv_id,))
+                    db.log_event(conn, "no_order_match", {"id": inv_id})
+                    conn.commit()
+                    return self._json({"ok": True})
+                if action == "match":
+                    line_id = data.get("order_line_id")
+                    manual = bool(line_id)
+                    if not line_id:
+                        inv = conn.execute("SELECT * FROM invoices WHERE id=?", (inv_id,)).fetchone()
+                        line_id, reason = auto_match(conn, inv)
+                        if not line_id:
+                            return self._json({"ok": False, "error": reason})
+                        link_invoice(conn, inv_id, int(line_id), reason, "auto")
+                    else:
+                        link_invoice(conn, inv_id, int(line_id), data.get("reason") or "手动指定的订单", "manual")
+                    return self._json({"ok": True})
+                if action == "drop":
+                    note = (data.get("note") or "").strip()
+                    conn.execute("UPDATE invoices SET state='dropped', batch_id=NULL, note=CASE WHEN ?<>'' THEN ? ELSE note END"
+                                 " WHERE id=?", (note, note, inv_id))
+                    inv = conn.execute("SELECT * FROM invoices WHERE id=?", (inv_id,)).fetchone()
+                    if inv:
+                        _move_to_unreimb(conn, inv)
+                    db.log_event(conn, "drop_invoice", {"id": inv_id, "note": note})
+                    conn.commit()
+                    return self._json({"ok": True})
+                if action == "void":
+                    conn.execute("UPDATE invoices SET state='void' WHERE id=?", (inv_id,))
+                    db.log_event(conn, "void_invoice", {"id": inv_id})
+                    conn.commit()
+                    return self._json({"ok": True})
+                if action == "restore":
+                    inv = conn.execute("SELECT * FROM invoices WHERE id=?", (inv_id,)).fetchone()
+                    conn.execute("UPDATE invoices SET state='matched' WHERE id=? AND state IN ('dropped','void')", (inv_id,))
+                    if inv and inv["file_path"] and os.path.isfile(inv["file_path"]):
+                        month = (inv["date"] or "")[:7] or "未分类"
+                        try:
+                            p = move_file(inv["file_path"], os.path.join(db.DIRS["library_matched"], month))
+                            conn.execute("UPDATE invoices SET file_path=? WHERE id=?", (p, inv_id))
+                        except Exception:
+                            pass
+                    conn.commit()
+                    return self._json({"ok": True})
+
+            m = re.match(r"^/api/attachments/(\d+)/delete$", path)
+            if m:
+                aid = int(m.group(1))
+                row = conn.execute("SELECT * FROM attachments WHERE id=?", (aid,)).fetchone()
+                if row:
+                    d = os.path.join(db.DIRS["trash"], "删除附件_%s" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+                    os.makedirs(d, exist_ok=True)
+                    if row["path"] and os.path.isfile(row["path"]):
+                        try:
+                            shutil.move(row["path"], _uniq_path(os.path.join(d, os.path.basename(row["path"]))))
+                        except Exception:
+                            pass
+                    conn.execute("DELETE FROM attachments WHERE id=?", (aid,))
+                    conn.commit()
+                return self._json({"ok": True})
+
+            if path == "/api/batches":
+                return self._json(self.create_batch(conn, self._payload()))
+
+            m = re.match(r"^/api/orders/(\d+)/(note|void|restore|delete|invoice_amount|tax_diff)$", path)
+            if m:
+                oid, act = int(m.group(1)), m.group(2)
+                data = self._payload()
+                if act == "note":
+                    conn.execute("UPDATE order_lines SET note=? WHERE id=?", (data.get("note", ""), oid))
+                elif act == "tax_diff":
+                    raw = data.get("tax_diff")
+                    try:
+                        v = float(raw) if raw not in (None, "", 0, "0") else 0.0
+                    except Exception:
+                        v = 0.0
+                    conn.execute("UPDATE order_lines SET tax_diff=? WHERE id=?", (v, oid))
+                elif act == "invoice_amount":
+                    raw = data.get("invoice_amount")
+                    try:
+                        v = float(raw) if raw not in (None, "", 0, "0") else None
+                    except Exception:
+                        v = None
+                    if v is not None and v <= 0:
+                        v = None
+                    conn.execute("UPDATE order_lines SET invoice_amount=? WHERE id=?", (v, oid))
+                elif act == "void":
+                    note = (data.get("note") or "").strip()
+                    conn.execute("UPDATE order_lines SET state='nobill', note=CASE WHEN ?<>'' THEN ? ELSE note END WHERE id=?",
+                                 (note, note, oid))
+                elif act == "restore":
+                    conn.execute("UPDATE order_lines SET state='open' WHERE id=?", (oid,))
+                elif act == "delete":
+                    conn.execute("UPDATE invoices SET order_line_id=NULL, state='new' WHERE order_line_id=?", (oid,))
+                    conn.execute("DELETE FROM order_lines WHERE id=?", (oid,))
+                conn.commit()
+                db.log_event(conn, "order_" + act, {"id": oid})
+                return self._json({"ok": True})
+
+            m = re.match(r"^/api/batches/(.+?)/(step|rollback|upload|status|note|check|uncheck|category|print|remove|pdf)$", path)
+            if m:
+                bid, action = urllib.parse.unquote(m.group(1)), m.group(2)
+                if action == "upload":
+                    return self._json(self.upload_batch(conn, bid))
+                if action == "pdf":
+                    p = self.latest_batch_pdf(conn, bid)
+                    if p:
+                        return self._json({"ok": True, "path": p})
+                    out, n = self.merge_batch_pdf(conn, bid)
+                    if not out:
+                        return self._json({"ok": False, "error": "这一批还没有可打印的材料"})
+                    return self._json({"ok": True, "path": out, "files": n})
+                if action == "remove":
+                    data = self._payload()
+                    inv_id = data.get("invoice_id")
+                    note = (data.get("note") or "").strip()
+                    inv = conn.execute("SELECT * FROM invoices WHERE id=? AND batch_id=?", (inv_id, bid)).fetchone()
+                    if not inv:
+                        return self._json({"ok": False, "error": "这批里没有这张发票"})
+                    left = conn.execute("SELECT COUNT(*) c FROM invoices WHERE batch_id=?", (bid,)).fetchone()["c"]
+                    if left <= 1:
+                        return self._json({"ok": False, "error": "最后一张不能单独移出；整批不报的话，直接标「无法报销」"})
+                    conn.execute("UPDATE invoices SET state='dropped', batch_id=NULL, note=CASE WHEN ?<>'' THEN ? ELSE note END"
+                                 " WHERE id=?", (note, note, inv_id))
+                    _move_to_unreimb(conn, inv)
+                    self.recalc_batch(conn, bid)
+                    conn.commit()
+                    db.log_event(conn, "batch_remove_invoice", {"batch": bid, "no": inv["no"], "note": note})
+                    return self._json({"ok": True})
+                if action == "print":
+                    out, n = self.merge_batch_pdf(conn, bid)
+                    if not out:
+                        return self._json({"ok": False, "error": "没有可以打印的材料"})
+                    return self._json({"ok": True, "path": out, "files": n})
+                data = self._payload()
+                if action == "uncheck":
+                    key = data.get("key")
+                    row = conn.execute("SELECT uploaded FROM batch_checks WHERE batch_id=? AND key=?",
+                                       (bid, key)).fetchone()
+                    if row and row["uploaded"]:
+                        d = os.path.join(db.DIRS["trash"], "撤销材料_%s_%s" % (bid, datetime.now().strftime("%H%M%S")))
+                        os.makedirs(d, exist_ok=True)
+                        try:
+                            shutil.move(row["uploaded"], _uniq_path(os.path.join(d, os.path.basename(row["uploaded"]))))
+                        except Exception:
+                            pass
+                        conn.execute("DELETE FROM attachments WHERE path=?", (row["uploaded"],))
+                    conn.execute("UPDATE batch_checks SET done=0, uploaded=NULL WHERE batch_id=? AND key=?", (bid, key))
+                    conn.commit()
+                    return self._json({"ok": True})
+                if action == "category":
+                    cat = data.get("category", "")
+                    conn.execute("UPDATE batches SET category=? WHERE id=?", (cat, bid))
+                    irows = conn.execute("SELECT * FROM invoices WHERE batch_id=?", (bid,)).fetchall()
+                    total = round(sum((r["total"] or 0) for r in irows), 2)
+                    conn.execute("DELETE FROM batch_checks WHERE batch_id=?", (bid,))
+                    for c in build_checks(irows, total, cat):
+                        conn.execute("INSERT INTO batch_checks(batch_id,key,label,hint,done,stage) VALUES(?,?,?,?,0,?)",
+                                     (bid, c["key"], c["label"], c.get("hint", ""), c.get("stage", "supp")))
+                    conn.commit()
+                    return self._json({"ok": True})
+                if action == "check":
+                    key = data.get("key")
+                    if data.get("done"):
+                        conn.execute("UPDATE batch_checks SET done=1 WHERE batch_id=? AND key=?", (bid, key))
+                        conn.commit()
+                        return self._json({"ok": True})
+                    if key == "invoice_audit":
+                        exists = conn.execute(
+                            "SELECT 1 FROM batch_checks WHERE batch_id=? AND key=?", (bid, key)).fetchone()
+                        if not exists:
+                            conn.execute(
+                                "INSERT INTO batch_checks(batch_id,key,label,hint,done,stage) VALUES(?,?,?,?,0,'submit')",
+                                (bid, key, "官方发票审核单", "发票没过学校系统时补这张"))
+                            conn.commit()
+                    return self._json({"ok": True})
+                if action == "step":
+                    return self._json(self.step_done(conn, bid, data.get("key")))
+                if action == "rollback":
+                    return self._json(self.step_rollback(conn, bid, data.get("key")))
+                if action == "status":
+                    return self._json(self.set_status(conn, bid, data.get("status"), data.get("note")))
+                if action == "note":
+                    conn.execute("UPDATE batches SET note=? WHERE id=?", (data.get("note", ""), bid))
+                    conn.commit()
+                    return self._json({"ok": True})
+
+            if path == "/api/orders/manual":
+                d = self._payload()
+                if not (d.get("item") or "").strip():
+                    return self._json({"ok": False, "error": "商品名称必须填"})
+                qty = float(d.get("qty") or 1)
+                unit = float(d.get("unit_price") or 0)
+                paid = float(d.get("paid") or (unit * qty))
+                conn.execute(
+                    "INSERT INTO order_lines(platform,order_no,order_time,order_status,shop,item,spec,qty,"
+                    "unit_price,paid,freight,adj,link,receiver,note,state,created_at,import_batch)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (d.get("platform") or "手动", d.get("order_no") or "", d.get("order_time") or "",
+                     "手动录入", d.get("shop") or "", d.get("item") or "", d.get("spec") or "", qty,
+                     unit, paid, float(d.get("freight") or 0), float(d.get("adj") or 0),
+                     d.get("link") or "", "", d.get("note") or "", "open", db.now(), "手动录入"))
+                conn.commit()
+                return self._json({"ok": True})
+
+            if path == "/api/reset":
+                return self._json(self.reset_data(conn, self._payload()))
+
+            if path == "/api/export":
+                data = self._payload()
+                kind = data.get("kind", "ledger")
+                stamp = datetime.now().strftime("%Y%m%d_%H%M")
+                if kind == "missing":
+                    out = os.path.join(db.DIRS["export"], "缺票清单_%s.xlsx" % stamp)
+                    n = excelio.export_missing(conn, out)
+                elif kind == "batch":
+                    bid = data.get("id")
+                    row = conn.execute("SELECT status FROM batches WHERE id=?", (bid,)).fetchone()
+                    base = db.DIRS["archive"] if row and row["status"] == "已到账" else db.DIRS["batches"]
+                    out_dir = os.path.join(base, bid)
+                    os.makedirs(out_dir, exist_ok=True)
+                    out = os.path.join(out_dir, "报销明细_%s.xlsx" % stamp)
+                    n = excelio.export_batch(conn, out, bid)
+                else:
+                    out = os.path.join(db.DIRS["export"], "台账_%s.xlsx" % stamp)
+                    n = excelio.export_ledger(conn, out)
+                return self._json({"ok": True, "path": out, "rows": n})
+
+            if path == "/api/settings":
+                data = self._payload()
+                for k, v in (data.get("settings") or {}).items():
+                    db.set_setting(k, v, conn)
+                return self._json({"ok": True})
+
+            if path == "/api/heartbeat":
+                with _LOCK:
+                    LAST_BEAT["t"] = time.monotonic()
+                    BYE_AT["t"] = None
+                return self._json({"ok": True})
+
+            if path == "/api/bye":
+                with _LOCK:
+                    BYE_AT["t"] = time.monotonic() + BYE_DELAY
+                return self._json({"ok": True})
+
+            if path == "/api/shutdown":
+                self._json({"ok": True})
+                threading.Timer(0.35, self.server.shutdown).start()
+                return
+
+            if path == "/api/open":
+                target = os.path.abspath(self._payload().get("path", "") or "")
+                root = os.path.abspath(db.ROOT)
+                if not target.startswith(root):
+                    return self._json({"ok": False, "error": "只能打开程序目录里的位置"})
+                if not os.path.exists(target):
+                    return self._json({"ok": False, "error": "路径不存在"})
+                os.startfile(target)  # noqa: 仅 Windows
+                return self._json({"ok": True})
+
+            return self._json({"ok": False, "error": "not found"}, 404)
+        finally:
+            conn.close()
+
+    # ─────────── 业务 ───────────
+    # ─────────── 数据清理 ───────────
+    def recalc_batch(self, conn, bid):
+        inv_total = conn.execute("SELECT COALESCE(SUM(total),0) s FROM invoices WHERE batch_id=?",
+                                 (bid,)).fetchone()["s"]
+        pay = 0.0
+        freight = adj = 0.0
+        seen = set()
+        for inv in conn.execute("SELECT order_line_id,total FROM invoices WHERE batch_id=?", (bid,)).fetchall():
+            if inv["order_line_id"]:
+                if inv["order_line_id"] in seen:
+                    continue          # 同一订单的多张发票，实付只算一次
+                seen.add(inv["order_line_id"])
+                l = conn.execute("SELECT * FROM order_lines WHERE id=?", (inv["order_line_id"],)).fetchone()
+                if l:
+                    pay += line_pay(l)
+                    freight += l["freight"] or 0
+                    adj += l["adj"] or 0
+                    continue
+            pay += inv["total"] or 0
+        conn.execute("UPDATE batches SET inv_total=?, pay=?, freight=?, adj=? WHERE id=?",
+                     (round(inv_total, 2), round(pay, 2), round(freight, 2), round(adj, 2), bid))
+
+    def _trash(self, paths, tag):
+        paths = [p for p in (paths or []) if p and os.path.isfile(p)]
+        if not paths:
+            return None
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        d = os.path.join(db.DIRS["trash"], "%s_%s" % (ts, tag))
+        os.makedirs(d, exist_ok=True)
+        for p in paths:
+            try:
+                shutil.move(p, _uniq_path(os.path.join(d, os.path.basename(p))))
+            except Exception:
+                pass
+        return d
+
+    def _clear_batches(self, conn):
+        rows = conn.execute("SELECT * FROM batches").fetchall()
+        for b in rows:
+            for inv in conn.execute("SELECT * FROM invoices WHERE batch_id=?", (b["id"],)).fetchall():
+                moved = None
+                if inv["file_path"] and os.path.isfile(inv["file_path"]):
+                    month = (inv["date"] or "")[:7] or "未分类"
+                    try:
+                        moved = move_file(inv["file_path"], os.path.join(db.DIRS["library_matched"], month))
+                    except Exception:
+                        moved = None
+                conn.execute("UPDATE invoices SET state='matched', batch_id=NULL, file_path=COALESCE(?,file_path) WHERE id=?",
+                             (moved, inv["id"]))
+            for p in (os.path.join(db.DIRS["batches"], b["id"]),
+                      os.path.join(db.DIRS["backup"], b["id"]),
+                      os.path.join(db.DIRS["archive"], b["id"])):
+                if os.path.isdir(p):
+                    d = os.path.join(db.DIRS["trash"], "批次_%s_%s" % (b["id"], datetime.now().strftime("%H%M%S")))
+                    os.makedirs(d, exist_ok=True)
+                    try:
+                        shutil.move(p, os.path.join(d, os.path.basename(p)))
+                    except Exception:
+                        pass
+            conn.execute("DELETE FROM batch_steps WHERE batch_id=?", (b["id"],))
+            conn.execute("DELETE FROM batch_checks WHERE batch_id=?", (b["id"],))
+            conn.execute("DELETE FROM attachments WHERE batch_id=?", (b["id"],))
+            conn.execute("DELETE FROM batches WHERE id=?", (b["id"],))
+        conn.commit()
+        return len(rows)
+
+    def _clear_invoices(self, conn, state, tag):
+        rows = conn.execute("SELECT * FROM invoices WHERE state=? AND batch_id IS NULL", (state,)).fetchall()
+        self._trash([r["file_path"] for r in rows], tag)
+        for r in rows:
+            conn.execute("DELETE FROM invoices WHERE id=?", (r["id"],))
+        conn.commit()
+        return len(rows)
+
+    def _empty_folder(self, folder, tag):
+        if not os.path.isdir(folder):
+            return 0
+        files = []
+        for root, _, fs in os.walk(folder):
+            for f in fs:
+                files.append(os.path.join(root, f))
+        self._trash(files, tag)
+        return len(files)
+
+    def reset_data(self, conn, data):
+        target = data.get("target")
+        if (data.get("confirm") or "").strip() != "清空":
+            return {"ok": False, "error": "确认文字不对"}
+        if target == "orders":
+            n = conn.execute("SELECT COUNT(*) c FROM order_lines").fetchone()["c"]
+            conn.execute("UPDATE invoices SET order_line_id=NULL, state=CASE WHEN state='matched' THEN 'new' ELSE state END"
+                         " WHERE order_line_id IS NOT NULL")
+            conn.execute("DELETE FROM order_lines")
+            conn.commit()
+        elif target == "inbox":
+            n = self._clear_invoices(conn, "new", "清空待识别")
+            n += self._empty_folder(db.DIRS["inbox"], "清空待识别文件夹")
+        elif target == "matched":
+            n = self._clear_invoices(conn, "matched", "清空已匹配")
+        elif target == "batches":
+            n = self._clear_batches(conn)
+            n += self._empty_folder(db.DIRS["batches"], "清空批次")
+            n += self._empty_folder(db.DIRS["backup"], "清空批次备份")
+        elif target == "all":
+            n = self._clear_batches(conn)
+            for st in ("new", "matched"):
+                n += self._clear_invoices(conn, st, "清空全部")
+            for st in ("dropped", "void"):
+                n += self._clear_invoices(conn, st, "清空全部")
+            n += self._empty_folder(db.DIRS["inbox"], "清空全部")
+            n += self._empty_folder(db.DIRS["library"], "清空全部")
+            n += self._empty_folder(db.DIRS["batches"], "清空全部")
+            n += self._empty_folder(db.DIRS["backup"], "清空全部")
+            n += self._empty_folder(db.DIRS["archive"], "清空全部")
+            conn.execute("DELETE FROM order_lines")
+            conn.commit()
+        else:
+            return {"ok": False, "error": "不认识的清理目标"}
+        n += self.sweep_orphans(conn, "清理孤立文件")
+        db.log_event(conn, "reset", {"target": target, "removed": n})
+        conn.commit()
+        return {"ok": True, "removed": n}
+
+    def sweep_orphans(self, conn, tag="清理孤立文件"):
+        """把工作区里数据库已经不认识的残留文件挪进回收站，顺手删掉空文件夹。
+
+        规则：
+        - 02_发票库：数据库里没有记录的 PDF 视为孤立
+        - 03_报销批次 / 04_批次备份 / 05_已到账：整个批次目录都不在库里才清
+        - 01_待识别发票：不动（可能是你刚丢进去还没扫描的）
+        """
+        known = set()
+        for r in conn.execute("SELECT file_path FROM invoices WHERE file_path IS NOT NULL"):
+            if r["file_path"]:
+                known.add(os.path.abspath(r["file_path"]))
+        for r in conn.execute("SELECT path FROM attachments WHERE path IS NOT NULL"):
+            if r["path"]:
+                known.add(os.path.abspath(r["path"]))
+        for r in conn.execute("SELECT uploaded FROM batch_checks WHERE uploaded IS NOT NULL"):
+            if r["uploaded"]:
+                known.add(os.path.abspath(r["uploaded"]))
+        live_batches = {r["id"] for r in conn.execute("SELECT id FROM batches")}
+
+        moved = []
+        for dirpath, _, files in os.walk(db.DIRS["library"]):
+            for f in files:
+                p = os.path.abspath(os.path.join(dirpath, f))
+                if p not in known:
+                    moved.append(p)
+
+        for root_name in ("batches", "backup", "archive"):
+            root = db.DIRS[root_name]
+            if not os.path.isdir(root):
+                continue
+            for name in os.listdir(root):
+                p = os.path.join(root, name)
+                if not os.path.isdir(p) or name in live_batches:
+                    continue
+                for dirpath, _, files in os.walk(p):
+                    for f in files:
+                        moved.append(os.path.abspath(os.path.join(dirpath, f)))
+
+        if moved:
+            self._trash(moved, tag)
+        for root_name in ("library", "batches", "backup", "archive"):
+            db.remove_empty_dirs(db.DIRS[root_name])
+        return len(moved)
+
+    def scan_inbox(self, conn):
+        added, dup, failed = [], [], []
+        for name in sorted(os.listdir(db.DIRS["inbox"])):
+            if not name.lower().endswith(".pdf"):
+                continue
+            src = os.path.join(db.DIRS["inbox"], name)
+            try:
+                info = invoice_parser.parse_invoice_pdf(src)
+            except Exception as e:
+                failed.append({"file": name, "error": str(e)})
+                continue
+            if conn.execute("SELECT 1 FROM invoices WHERE no=?", (info["no"],)).fetchone():
+                # 重复发票：直接挪进回收站，不留在待识别里
+                d = os.path.join(db.DIRS["trash"], "重复发票_%s" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+                os.makedirs(d, exist_ok=True)
+                try:
+                    shutil.move(src, _uniq_path(os.path.join(d, name)))
+                except Exception:
+                    pass
+                dup.append({"file": name, "no": info["no"], "trashed": True})
+                continue
+            month = (info["date"] or "")[:7] or datetime.now().strftime("%Y-%m")
+            dst_dir = os.path.join(db.DIRS["library_unmatched"], month)
+            new_path = move_file(src, dst_dir, newname=invoice_file_name(info))
+            conn.execute(
+                "INSERT INTO invoices(no,date,buyer,buyer_tax,seller,seller_tax,item,qty,amount,tax,total,"
+                "order_no_hint,file,file_path,orig_name,state,flow,created_at,raw)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (info["no"], info["date"], info["buyer"], info["buyer_tax"], info["seller"],
+                 info["seller_tax"], info["item"], info["qty"], info["amount"], info["tax"],
+                 info["total"], info["order_no_hint"], os.path.basename(new_path), new_path, name,
+                 "new", info["flow"], db.now(), json.dumps(info, ensure_ascii=False)))
+            inv_id = conn.execute("SELECT last_insert_rowid() id").fetchone()["id"]
+            line_id, reason = auto_match(conn, conn.execute(
+                "SELECT * FROM invoices WHERE id=?", (inv_id,)).fetchone())
+            if line_id:
+                link_invoice(conn, inv_id, line_id, reason)
+            added.append({"file": name, "no": info["no"], "total": info["total"],
+                          "matched": bool(line_id), "reason": reason})
+        conn.commit()
+        return {"ok": True, "added": added, "dup": dup, "failed": failed}
+
+    def create_batch(self, conn, data):
+        ids = [int(i) for i in data.get("invoice_ids") or []]
+        if not ids:
+            return {"ok": False, "error": "没有选发票"}
+        rows = [conn.execute("SELECT * FROM invoices WHERE id=?", (i,)).fetchone() for i in ids]
+        if any(r is None for r in rows):
+            return {"ok": False, "error": "有发票不存在"}
+        if any(r["state"] != "matched" or r["batch_id"] for r in rows):
+            return {"ok": False, "error": "有发票已经进过批次，不能重复报"}
+
+        date = data.get("date") or datetime.now().strftime("%Y-%m-%d")
+        seq = 1
+        while conn.execute("SELECT 1 FROM batches WHERE id=?", ("%s-%d" % (date, seq),)).fetchone():
+            seq += 1
+        bid = "%s-%d" % (date, seq)
+
+        pay = 0.0
+        freight = 0.0
+        adj = 0.0
+        seen_lines = set()
+        for r in rows:
+            if r["order_line_id"]:
+                if r["order_line_id"] in seen_lines:
+                    continue          # 一单多票：实付只算一次
+                seen_lines.add(r["order_line_id"])
+                l = conn.execute("SELECT * FROM order_lines WHERE id=?", (r["order_line_id"],)).fetchone()
+                if l:
+                    pay += line_pay(l)
+                    freight += l["freight"] or 0
+                    adj += l["adj"] or 0
+                    continue
+            pay += r["total"] or 0
+        inv_total = round(sum((r["total"] or 0) for r in rows), 2)
+
+        checks = build_checks(rows, inv_total, data.get("category") or "")
+        flows = {r["flow"] or "普通" for r in rows}
+
+        moves = []
+        batch_dir = os.path.join(db.DIRS["batches"], bid)
+        inv_dir = os.path.join(batch_dir, "发票")
+        backup_dir = os.path.join(db.DIRS["backup"], bid)
+        os.makedirs(inv_dir, exist_ok=True)
+        os.makedirs(backup_dir, exist_ok=True)
+        for idx, r in enumerate(rows, 1):
+            if r["file_path"] and os.path.isfile(r["file_path"]):
+                # 1) 先留一份备份  2) 再移动进批次目录，名字前加序号
+                bak = _uniq_path(os.path.join(backup_dir, os.path.basename(r["file_path"])))
+                shutil.copy2(r["file_path"], bak)
+                new_path = move_file(r["file_path"], inv_dir, record=moves,
+                                     newname="%d_%s" % (idx, os.path.basename(r["file_path"])))
+                conn.execute("UPDATE invoices SET file_path=?, file=? WHERE id=?",
+                             (new_path, os.path.basename(new_path), r["id"]))
+            conn.execute("UPDATE invoices SET state='batched', batch_id=? WHERE id=?", (bid, r["id"]))
+
+        db.add_batch(conn, bid, date, data.get("acct") or "办公用品", data.get("note") or "",
+                     round(pay, 2), inv_total, round(freight, 2), round(adj, 2), checks)
+        db.log_event(conn, "create_batch", {"batch": bid, "moves": moves, "invoices": [r["no"] for r in rows]})
+        conn.commit()
+        return {"ok": True, "id": bid}
+
+    def step_done(self, conn, bid, key):
+        if not key:
+            return {"ok": False, "error": "缺少步骤"}
+        conn.execute("UPDATE batch_steps SET done=1, done_at=? WHERE batch_id=? AND key=?",
+                     (db.now(), bid, key))
+        if key == "submit":
+            conn.execute("UPDATE batches SET status='待财务审核' WHERE id=?", (bid,))
+        elif key == "print":
+            conn.execute("UPDATE batches SET status='待投递' WHERE id=?", (bid,))
+        db.log_event(conn, "step_done", {"batch": bid, "key": key})
+        conn.commit()
+        return {"ok": True}
+
+    def step_rollback(self, conn, bid, key):
+        row = conn.execute("SELECT seq FROM batch_steps WHERE batch_id=? AND key=?", (bid, key)).fetchone()
+        if not row:
+            return {"ok": False, "error": "步骤不存在"}
+        conn.execute("UPDATE batch_steps SET done=0, done_at=NULL WHERE batch_id=? AND seq>=?",
+                     (bid, row["seq"]))
+        remain = conn.execute(
+            "SELECT key FROM batch_steps WHERE batch_id=? AND done=0 ORDER BY seq LIMIT 1", (bid,)).fetchone()
+        status = "待投递" if remain and remain["key"] == "submit" else "待打印签字"
+        conn.execute("UPDATE batches SET status=? WHERE id=?", (status, bid))
+        conn.commit()
+        return {"ok": True}
+
+    def set_status(self, conn, bid, status, note=None):
+        if status not in ("待财务审核", "被打回", "已到账"):
+            return {"ok": False, "error": "不支持的状态"}
+        if status == "已到账":
+            conn.execute("UPDATE batches SET status='已到账', arrived_at=? WHERE id=?", (db.now(), bid))
+            src = os.path.join(db.DIRS["batches"], bid)
+            dst = os.path.join(db.DIRS["archive"], bid)
+            if os.path.isdir(src):
+                os.makedirs(db.DIRS["archive"], exist_ok=True)
+                if os.path.isdir(dst):
+                    shutil.rmtree(dst)
+                shutil.move(src, dst)
+            bak = os.path.join(db.DIRS["backup"], bid)
+            if os.path.isdir(bak):
+                shutil.rmtree(bak, ignore_errors=True)
+            for r in conn.execute("SELECT file_path FROM invoices WHERE batch_id=?", (bid,)).fetchall():
+                if r["file_path"]:
+                    conn.execute("UPDATE invoices SET file_path=? WHERE file_path=?",
+                                 (r["file_path"].replace(os.path.join(db.DIRS["batches"], bid),
+                                                         os.path.join(db.DIRS["archive"], bid)), r["file_path"]))
+        else:
+            conn.execute("UPDATE batches SET status=? WHERE id=?", (status, bid))
+        if note is not None:
+            conn.execute("UPDATE batches SET note=? WHERE id=?", (note, bid))
+        db.log_event(conn, "batch_status", {"batch": bid, "status": status})
+        conn.commit()
+        return {"ok": True}
+
+    def upload_batch(self, conn, bid):
+        q = self._query()
+        kind = (q.get("kind") or ["attach"])[0]
+        name = _safe_name(urllib.parse.unquote(self.headers.get("X-Filename") or "attachment.bin"))
+        raw = self._body()
+        sub = "附件" if kind == "attach" else "材料"
+        d = os.path.join(db.DIRS["batches"], bid, sub)
+        os.makedirs(d, exist_ok=True)
+
+        # 同一项重新上传：旧文件挪去回收站，别留在打印里
+        trash_dir = os.path.join(db.DIRS["trash"], "旧材料_%s_%s" % (bid, datetime.now().strftime("%H%M%S")))
+        olds = []
+        if kind == "asset":
+            olds = conn.execute("SELECT * FROM attachments WHERE batch_id=? AND kind='asset'", (bid,)).fetchall()
+        elif kind.startswith("check:"):
+            key0 = kind.split(":", 1)[1]
+            prev = conn.execute("SELECT uploaded FROM batch_checks WHERE batch_id=? AND key=?", (bid, key0)).fetchone()
+            if prev and prev["uploaded"]:
+                olds = conn.execute("SELECT * FROM attachments WHERE path=?", (prev["uploaded"],)).fetchall()
+        for old in olds:
+            if old["path"] and os.path.isfile(old["path"]):
+                os.makedirs(trash_dir, exist_ok=True)
+                try:
+                    shutil.move(old["path"], _uniq_path(os.path.join(trash_dir, os.path.basename(old["path"]))))
+                except Exception:
+                    pass
+            conn.execute("DELETE FROM attachments WHERE id=?", (old["id"],))
+
+        dst = _uniq_path(os.path.join(d, name))
+        with open(dst, "wb") as f:
+            f.write(raw)
+        conn.execute("INSERT INTO attachments(batch_id,name,path,size,kind,created_at) VALUES(?,?,?,?,?,?)",
+                     (bid, os.path.basename(dst), dst, len(raw), kind, db.now()))
+        warn = ""
+        vkey = kind.split(":", 1)[1] if kind.startswith("check:") else (kind if kind in ("asset", "contract") else "")
+        if vkey:
+            okv, msg = validate_material(dst, vkey)
+            if msg:
+                warn = msg
+        if kind.startswith("check:"):
+            key = kind.split(":", 1)[1]
+            conn.execute("UPDATE batch_checks SET done=1, uploaded=? WHERE batch_id=? AND key=?",
+                         (dst, bid, key))
+            if key == "fixed_sheet":
+                # 集成单据里已经含报销单，资产登记那一步直接算完成
+                conn.execute("UPDATE batch_steps SET done=1, done_at=? WHERE batch_id=? AND key='asset'",
+                             (db.now(), bid))
+        db.log_event(conn, "upload", {"batch": bid, "kind": kind, "name": os.path.basename(dst)})
+        conn.commit()
+        return {"ok": True, "path": dst, "warn": warn}
+
+    def _batch_dir(self, conn, bid):
+        row = conn.execute("SELECT status FROM batches WHERE id=?", (bid,)).fetchone()
+        base = db.DIRS["archive"] if row and row["status"] == "已到账" else db.DIRS["batches"]
+        return os.path.join(base, bid)
+
+    def latest_batch_pdf(self, conn, bid):
+        d = self._batch_dir(conn, bid)
+        if not os.path.isdir(d):
+            return None
+        files = [os.path.join(d, f) for f in os.listdir(d)
+                 if f.lower().startswith("打印") and f.lower().endswith(".pdf")]
+        if not files:
+            return None
+        files.sort(key=os.path.getmtime, reverse=True)
+        return files[0]
+
+    def merge_batch_pdf(self, conn, bid):
+        """把这一批的材料 + 发票按顺序拼成一个 PDF，放在这一批的文件夹里。"""
+        try:
+            import fitz
+        except Exception:
+            return None, 0
+        files = []
+        seen = set()
+
+        def add(p):
+            if p and os.path.isfile(p) and p not in seen:
+                seen.add(p)
+                files.append(p)
+
+        for a in conn.execute("SELECT path FROM attachments WHERE batch_id=? AND kind='asset' ORDER BY id DESC LIMIT 1", (bid,)):
+            add(a["path"])
+        for c in conn.execute("SELECT uploaded FROM batch_checks WHERE batch_id=? AND key!='asset_pic' ORDER BY id", (bid,)):
+            add(c["uploaded"])
+        for a in conn.execute("SELECT path FROM attachments WHERE batch_id=? AND kind='attach' ORDER BY id", (bid,)):
+            add(a["path"])
+        for i in conn.execute("SELECT file_path FROM invoices WHERE batch_id=? ORDER BY id", (bid,)):
+            add(i["file_path"])
+
+        if not files:
+            return None, 0
+        out_dir = self._batch_dir(conn, bid)
+        os.makedirs(out_dir, exist_ok=True)
+        out = os.path.join(out_dir, "打印件_%s.pdf" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+        new = fitz.open()
+        for f in files:
+            if f.lower().endswith(".pdf"):
+                try:
+                    src = fitz.open(f)
+                    start = new.page_count
+                    new.insert_pdf(src)
+                    # 横版页统一转成竖版，拼出来好打印
+                    for pno in range(src.page_count):
+                        r = src[pno].rect
+                        if r.width > r.height + 1:
+                            page = new[start + pno]
+                            if page.rotation % 180 == 0:
+                                page.set_rotation((page.rotation + 90) % 360)   # 顺时针转 90°
+                            else:
+                                page.set_rotation((page.rotation - 90) % 360)   # 本来就被转过，转回来
+                    src.close()
+                except Exception:
+                    continue
+            else:
+                try:
+                    page = new.new_page(width=595, height=842)
+                    try:
+                        pix = fitz.Pixmap(f)
+                        wide = pix.width > pix.height
+                        pix = None
+                    except Exception:
+                        wide = False
+                    page.insert_image(page.rect, filename=f, rotate=90 if wide else 0)
+                except Exception:
+                    continue
+        if new.page_count == 0:
+            new.close()
+            return None, 0
+        new.save(out)
+        new.close()
+        db.log_event(conn, "print_merge", {"batch": bid, "files": len(files)})
+        conn.commit()
+        return out, len(files)
+
+
+def _port_alive(port):
+    s = socket.socket()
+    s.settimeout(0.4)
+    try:
+        s.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _open_browser():
+    try:
+        import webbrowser
+        webbrowser.open("http://127.0.0.1:%d" % PORT)
+    except Exception:
+        pass
+
+
+def _fatal_box(msg):
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, msg, "YKL西交报销助手 · 启动失败", 0x10)
+    except Exception:
+        pass
+
+
+def migrate_print_pdfs():
+    """老版本把合并打印件放在 07_导出，名字里带批次号；这里顺手挪回批次目录。"""
+    d = db.DIRS["export"]
+    if not os.path.isdir(d):
+        return 0
+    moved = 0
+    conn = db.connect()
+    try:
+        for f in os.listdir(d):
+            if not (f.startswith("打印") and f.lower().endswith(".pdf")):
+                continue
+            parts = f.split("_")
+            if len(parts) < 2:
+                continue
+            bid = parts[1]
+            row = conn.execute("SELECT status FROM batches WHERE id=?", (bid,)).fetchone()
+            if not row:
+                continue
+            base = db.DIRS["archive"] if row["status"] == "已到账" else db.DIRS["batches"]
+            target = os.path.join(base, bid)
+            os.makedirs(target, exist_ok=True)
+            try:
+                shutil.move(os.path.join(d, f), os.path.join(target, f))
+                moved += 1
+            except Exception:
+                pass
+    finally:
+        conn.close()
+    return moved
+
+
+def main():
+    try:
+        import openpyxl  # noqa: F401
+        import fitz  # noqa: F401
+    except ImportError as e:
+        print("缺少依赖：%s" % e)
+        print("请先运行：  python -m pip install pymupdf openpyxl")
+        _fatal_box("缺少依赖：%s\n\n请先在命令行运行：\npython -m pip install pymupdf openpyxl" % e)
+        return
+
+    # 已经开着一个了：直接把浏览器叫起来，不再起第二个
+    if _port_alive(PORT):
+        _open_browser()
+        return
+
+    try:
+        db.init_db()
+    except Exception:
+        msg = traceback.format_exc()
+        try:
+            os.makedirs(db.DIRS["logs"], exist_ok=True)
+            with open(os.path.join(db.DIRS["logs"], "启动失败.log"), "w", encoding="utf-8") as f:
+                f.write(msg)
+        except Exception:
+            pass
+        print(msg)
+        _fatal_box("启动失败，详情见：\n" + os.path.join(db.DIRS["logs"], "启动失败.log"))
+        return
+
+    try:
+        migrate_print_pdfs()
+    except Exception:
+        pass
+
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError as e:
+        _fatal_box("端口 %d 被占用：%s\n\n可以设置环境变量 REIMB_PORT 换一个端口。" % (PORT, e))
+        return
+
+    print("=" * 56)
+    print(" YKL西交报销助手 beta0.1")
+    print(" 地址：http://127.0.0.1:%d" % PORT)
+    print(" 工作区：%s" % db.WORK)
+    print(" 关掉网页就自动退出（约 %d 秒后）" % BYE_DELAY)
+    print("=" * 56)
+    threading.Thread(target=watchdog, args=(srv,), daemon=True).start()
+    if os.environ.get("REIMB_NO_BROWSER") != "1":
+        _open_browser()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        msg = traceback.format_exc()
+        try:
+            os.makedirs(db.DIRS["logs"], exist_ok=True)
+            with open(os.path.join(db.DIRS["logs"], "启动失败.log"), "a", encoding="utf-8") as f:
+                f.write(msg + "\n")
+        except Exception:
+            pass
+        _fatal_box("程序异常退出，详情见：\n" + os.path.join(db.DIRS["logs"], "启动失败.log"))
+
+

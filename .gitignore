@@ -1,0 +1,25 @@
+# 运行数据（每个人自己生成，不要提交）
+工作区/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 数据库
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# 日志与临时文件
+*.log
+.dsh-pdf-reader/
+_scratch/
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini
