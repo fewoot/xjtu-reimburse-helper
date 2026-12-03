@@ -169,47 +169,51 @@ def parse_invoice_pdf(path):
     doc = fitz.open(path)
     if doc.page_count == 0:
         raise InvoiceParseError("空 PDF")
-    page = doc[0]
-    text = page.get_text("text") or ""
-    if len(text.strip()) < 20:
+
+    pages = []
+    text_all = ""
+    for pno in range(doc.page_count):
+        pg = doc[pno]
+        t = pg.get_text("text") or ""
+        text_all += t + "\n"
+        words = pg.get_text("words")
+        pages.append({"text": t, "words": words, "w": pg.rect.width, "rows": _lines(words)})
+
+    if len(text_all.strip()) < 20:
         raise InvoiceParseError("没有文字层（可能是扫描件/照片），需要人工录入")
 
-    words = page.get_text("words")
-    rows = _lines(words)
-    page_w = page.rect.width
-
-    cols, header_y = _find_columns(rows)
-
-    # 合计行：找"合计"所在行
-    total_y = None
-    for r in rows:
-        joined = "".join(t[2] for t in r["items"])
-        if joined.replace(" ", "") in ("合计",) or joined.startswith("合计"):
-            total_y = r["y"]
+    # 表头以第一张有表格的页为准；多页发票每页都会重复表头
+    cols, header_y = None, None
+    for p in pages:
+        c, hy = _find_columns(p["rows"])
+        if c:
+            cols, header_y = c, hy
             break
-    if total_y is None:
-        for r in rows:
-            if r["y"] > (header_y or 0) + 20:
-                joined = "".join(t[2] for t in r["items"])
-                if "合计" in joined:
-                    total_y = r["y"]
-                    break
 
-    # ── 商品行 ──
+    # ── 商品行：跨页累加 ──
     item_texts, amounts, taxes, qtys, prices = [], [], [], [], []
-    if cols:
-        begin = header_y + 6
-        end = total_y if total_y else begin + 200
+    for p in pages:
+        rows = p["rows"]
+        page_cols, page_header_y = _find_columns(rows)
+        use_cols = page_cols or cols
+        if not use_cols:
+            continue
+        begin = (page_header_y + 6) if page_header_y is not None else 0
         for r in rows:
-            if not (begin < r["y"] < end):
+            if r["y"] <= begin:
                 continue
-            # 合计/价税合计那一行会稍微偏上，别当成商品行（它们带 ¥ 前缀）
+            joined = "".join(t[2] for t in r["items"]).replace(" ", "")
+            # 合计/小计/价税合计这类汇总行，以及带 ¥ 的行都不算商品
+            if any(k in joined for k in ("合计", "小计", "价税合计", "项目名称", "税率/征收率")):
+                continue
             if any(t[2].startswith("¥") or t[2].startswith("￥") for t in r["items"]):
                 continue
             buckets = {}
             for (x0, x1, t) in r["items"]:
-                c = _assign((x0 + x1) / 2, cols)
+                c = _assign((x0 + x1) / 2, use_cols)
                 buckets.setdefault(c, []).append(t)
+            if not (buckets.get("金额") or buckets.get("税额")):
+                continue
             if buckets.get("项目名称"):
                 item_texts.append("".join(buckets["项目名称"]))
             if buckets.get("金额"):
@@ -234,42 +238,57 @@ def parse_invoice_pdf(path):
     qty = round(sum(qtys), 4) if qtys else 1
     calc_total = round(amount_sum + tax_sum, 2)
 
-    # ── 价税合计 ──
+    # ── 价税合计：在所有页里找 ¥ 金额，和明细合计对得上就用它 ──
     money_tokens = []
-    for r in rows:
-        for (x0, x1, t) in r["items"]:
-            if t.startswith("¥") or t.startswith("￥"):
-                v = _num(t)
-                if v is not None:
-                    money_tokens.append(v)
+    for p in pages:
+        for r in p["rows"]:
+            for (x0, x1, t) in r["items"]:
+                if t.startswith("¥") or t.startswith("￥"):
+                    v = _num(t)
+                    if v is not None:
+                        money_tokens.append(v)
     total = None
     if calc_total > 0:
         for v in money_tokens:
             if abs(v - calc_total) < 0.02:
                 total = calc_total
                 break
+    if total is None and money_tokens:
+        # 明细没加对（比如少了一页），退而取票面上最大的金额
+        big = max(money_tokens)
+        total = big if not calc_total or abs(big - calc_total) > 0.02 else calc_total
     if total is None:
-        total = calc_total if calc_total > 0 else (max(money_tokens) if money_tokens else 0.0)
+        total = calc_total
 
     # ── 号码 / 日期 / 订单号 ──
     inv_no = ""
-    m = re.search(r"(?<!\d)(\d{20})(?!\d)", text)
+    m = re.search(r"(?<!\d)(\d{20})(?!\d)", text_all)
     if m:
         inv_no = m.group(1)
     if not inv_no:
-        m = re.search(r"发票号码[::]?\s*([0-9]{8,20})", text)
+        m = re.search(r"发票号码[::]?\s*([0-9]{8,20})", text_all)
         if m:
             inv_no = m.group(1)
 
-    m = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", text)
+    m = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", text_all)
     date = "%s-%02d-%02d" % (m.group(1), int(m.group(2)), int(m.group(3))) if m else ""
 
-    m = re.search(r"订单号[::]?\s*([0-9]{8,20})", text)
+    m = re.search(r"订单号[::]?\s*([0-9]{8,20})", text_all)
     order_hint = m.group(1) if m else ""
 
-    buyer, seller = _split_sides(words, page_w)
+    buyer, seller = _split_sides(pages[0]["words"], pages[0]["w"])
 
-    item_text = ((" / ".join if len(amounts) > 1 else "".join)([t for t in item_texts if t]))[:120]
+    names = []
+    for t in item_texts:
+        t = (t or "").strip()
+        if t and t not in names:
+            names.append(t)
+    if not names:
+        item_text = ""
+    elif len(names) == 1:
+        item_text = names[0][:120]
+    else:
+        item_text = ("%s 等 %d 项" % (names[0][:40], len(names)))[:120]
 
     result = {
         "no": inv_no,
@@ -284,7 +303,8 @@ def parse_invoice_pdf(path):
         "tax": tax_sum,
         "total": round(total, 2),
         "order_no_hint": order_hint,
-        "text_head": text[:400],
+        "text_head": text_all[:400],
+        "pages": doc.page_count,
     }
     result["flow"] = calc_flow(result["total"], result["qty"])
     doc.close()
