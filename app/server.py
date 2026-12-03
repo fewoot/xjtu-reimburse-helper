@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """西交报销助手 · 本地服务（只用标准库 http.server）"""
 import json
 import os
@@ -18,6 +18,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import db
 import excelio
 import parser as invoice_parser
+import update as update_mod
+
+
+def _setting(conn, key, default=""):
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def _set_setting(conn, key, value):
+    conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (key, str(value)))
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
@@ -380,6 +390,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/state":
                 return self._json(self.state(conn))
+            if path == "/api/update/status":
+                pend = update_mod.read_pending(db.WORK)
+                return self._json({
+                    "ok": True,
+                    "current": update_mod.APP_VERSION,
+                    "repo": _setting(conn, "update_repo", ""),
+                    "mode": _setting(conn, "update_mode", "auto"),
+                    "pending": pend,
+                    "last_check": _setting(conn, "update_last_check", ""),
+                })
+
             if path == "/api/orders":
                 q = self._query()
                 flt = (q.get("filter") or ["open"])[0]
@@ -510,12 +531,35 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "counts": counts, "arrived_total": round(money, 2),
                 "arrived_pay": round(paid, 2), "arrived_count": count,
                 "settings": db.get_settings(conn), "root": db.ROOT, "work": db.WORK,
-                "dirs": db.DIRS}
+                "dirs": db.DIRS, "version": update_mod.APP_VERSION}
 
     # ─────────── POST API ───────────
     def api_post(self, path):
         conn = db.connect()
         try:
+            if path == "/api/update/check":
+                repo = _setting(conn, "update_repo", "")
+                res = update_mod.check(repo)
+                _set_setting(conn, "update_last_check", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                conn.commit()
+                if res.get("ok") and res.get("has_update"):
+                    try:
+                        update_mod.download(res, db.WORK)
+                        res["downloaded"] = True
+                    except Exception as e:
+                        res["downloaded"] = False
+                        res["download_error"] = str(e)
+                return self._json(res)
+            if path == "/api/update/apply":
+                pend = update_mod.read_pending(db.WORK)
+                if not pend:
+                    return self._json({"ok": False, "error": "还没有下载好更新包，先点「检查更新」"})
+                try:
+                    update_mod.spawn_updater(db.ROOT, PORT)
+                except Exception as e:
+                    return self._json({"ok": False, "error": "启动更新器失败：%s" % e})
+                threading.Timer(1.2, self.server.shutdown).start()
+                return self._json({"ok": True, "restarting": True, "latest": pend.get("latest")})
             if path == "/api/orders/import":
                 name = urllib.parse.unquote(self.headers.get("X-Filename") or "orders.xlsx")
                 raw = self._body()
@@ -1380,6 +1424,39 @@ def migrate_print_pdfs():
     return moved
 
 
+def _update_boot_check(srv):
+    """启动后台检查一次更新；有新版就下好放在工作区，等下次启动（或点按钮）安装。"""
+    time.sleep(5)
+    try:
+        conn = db.connect()
+        repo = _setting(conn, "update_repo", "")
+        mode = _setting(conn, "update_mode", "auto")
+        last = _setting(conn, "update_last_check", "")
+        conn.close()
+        if not repo or mode == "off":
+            return
+        if last:
+            try:
+                age = time.time() - datetime.strptime(last, "%Y-%m-%d %H:%M:%S").timestamp()
+                if 0 <= age < 6 * 3600:
+                    return
+            except Exception:
+                pass
+        res = update_mod.check(repo)
+        conn = db.connect()
+        _set_setting(conn, "update_last_check", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        conn.commit()
+        conn.close()
+        if res.get("ok") and res.get("has_update") and not update_mod.read_pending(db.WORK):
+            try:
+                update_mod.download(res, db.WORK)
+                print("发现新版本 %s，已下载，重启后自动安装" % res.get("latest"))
+            except Exception as e:
+                print("下载更新失败：%s" % e)
+    except Exception:
+        pass
+
+
 def main():
     try:
         import openpyxl  # noqa: F401
@@ -1414,6 +1491,21 @@ def main():
     except Exception:
         pass
 
+    # 上次已经下载好更新包：自动装上去（装完新进程会由更新器拉起来）
+    try:
+        conn = db.connect()
+        mode = _setting(conn, "update_mode", "auto")
+        repo = _setting(conn, "update_repo", "")
+        pend = update_mod.read_pending(db.WORK)
+        conn.close()
+        if pend and repo and mode == "auto":
+            print("发现已下载的新版本 %s，正在安装…" % pend.get("latest", ""))
+            update_mod.spawn_updater(db.ROOT, PORT)
+            time.sleep(0.5)
+            return
+    except Exception:
+        traceback.print_exc()
+
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError as e:
@@ -1421,12 +1513,13 @@ def main():
         return
 
     print("=" * 56)
-    print(" YKL西交报销助手 beta0.1")
+    print(" YKL西交报销助手 v%s" % update_mod.APP_VERSION)
     print(" 地址：http://127.0.0.1:%d" % PORT)
     print(" 工作区：%s" % db.WORK)
     print(" 关掉网页就自动退出（约 %d 秒后）" % BYE_DELAY)
     print("=" * 56)
     threading.Thread(target=watchdog, args=(srv,), daemon=True).start()
+    threading.Thread(target=_update_boot_check, args=(srv,), daemon=True).start()
     if os.environ.get("REIMB_NO_BROWSER") != "1":
         _open_browser()
     try:
@@ -1449,5 +1542,6 @@ if __name__ == "__main__":
         except Exception:
             pass
         _fatal_box("程序异常退出，详情见：\n" + os.path.join(db.DIRS["logs"], "启动失败.log"))
+
 
 

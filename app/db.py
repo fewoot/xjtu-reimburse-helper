@@ -131,6 +131,9 @@ DEFAULT_SETTINGS = {
     "low": "https://zc.xjtu.edu.cn",
     "funds": "",
     "asset_prefix": "苑",
+    "update_repo": "",
+    "update_mode": "auto",
+    "update_last_check": "",
     "buyer_name": "西安交通大学",
     "buyer_tax": "12100000435230200R",
     "low_value_threshold": "500",
@@ -388,6 +391,7 @@ def batch_dict(conn, row):
     b["count"] = conn.execute("SELECT COUNT(*) c FROM invoices WHERE batch_id=?", (b["id"],)).fetchone()["c"]
     b["diff"] = round((b["inv_total"] or 0) - (b["pay"] or 0), 2)
     return b
+
 
 
 

@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -205,6 +205,11 @@
     font-size:15px;background:rgba(28,38,54,.75);text-align:center;line-height:1.8;}
   .dropmask .box b{font-size:17px;}
   .drop-hover{outline:2px dashed var(--primary);outline-offset:3px;background:var(--soft)!important;}
+  #updBanner{position:fixed;left:50%;transform:translateX(-50%);bottom:86px;z-index:85;
+    display:flex;align-items:center;gap:10px;background:#111827;color:#f9fafb;border:1px solid #374151;
+    padding:10px 14px;border-radius:12px;box-shadow:0 12px 30px rgba(0,0,0,.25);font-size:13px;max-width:92vw;}
+  #updBanner .btn.sm{background:#1f2937;border-color:#374151;color:#f9fafb;}
+  #updBanner .btn.primary{background:var(--primary);border-color:var(--primary);}
   .mask{position:fixed;inset:0;background:rgba(17,24,39,.42);display:none;align-items:center;justify-content:center;z-index:70;}
   .mask.show{display:flex;}
   .modal{background:var(--panel);border-radius:12px;width:520px;max-width:92vw;max-height:86vh;overflow:auto;
@@ -300,7 +305,7 @@
       <button class="setbtn" onclick="openSettings()"><span>⚙</span>设置</button>
     </div>
     <div class="side-foot"><span class="dot"></span>本地运行 · 数据不上传
-      <div class="credit">此软件由 YKL 设计制作<br>最后更新 2026年12月3日</div></div>
+      <div class="credit">此软件由 YKL 设计制作<br>最后更新 2026年11月12日</div></div>
   </aside>
 
   <main class="main">
@@ -320,6 +325,11 @@
 <div class="drawer" id="drawer"><div class="dr-h"><b id="drTitle"></b><div style="flex:1"></div>
   <button class="btn sm" onclick="closeDrawer()">关闭</button></div><div class="dr-b" id="drBody"></div></div>
 <div class="toast" id="toast"></div>
+<div id="updBanner" style="display:none">
+  <span id="updText"></span>
+  <button class="btn sm primary" onclick="applyUpdate()">立即更新</button>
+  <button class="btn sm" onclick="document.getElementById('updBanner').style.display='none'">稍后</button>
+</div>
 <div class="dropmask" id="dropmask"><div class="box"><b>松手就上传</b><br>发票 PDF / 审批表 / 报销单 / 截图都行</div></div>
 <div class="busy" id="busy"><div class="busy-box"><div class="spin"></div><div id="busyMsg">处理中…</div></div></div>
 <input type="file" id="fileInput" style="display:none">
@@ -405,11 +415,13 @@ async function bootstrap(){
   const st = await api('/api/state');
   S.counts = st.counts; S.settings = st.settings; S.root = st.root; S.work = st.work;
   S.dirs = st.dirs || {}; S.arrivedTotal = st.arrived_total; S.arrivedPay = st.arrived_pay || 0;
+  S.version = st.version || '';
   applySorts(st.settings);
   document.getElementById('rootChip').textContent = S.work || S.root;
   applyTheme();
   updateBadges();
   await go('home');
+  refreshUpdateBanner();
 }
 
 function updateBadges(){
@@ -1616,14 +1628,86 @@ async function copyValue(text, label){
   }catch(e2){ toast('复制失败，请手动选中复制'); }
 }
 
-function showFunds(){
-  const v = (S.settings.funds||'').trim();
+function showFunds(){  const v = (S.settings.funds||'').trim();
   if(!v){ toast('还没填可用经费，可以在设置里写'); openSettings(); return; }
   openModal(`<div class="mh">可用经费</div>
     <div class="mb"><div style="white-space:pre-wrap;font-size:13px;line-height:1.9">${esc(v)}</div>
       <div class="muted" style="font-size:11.5px;margin-top:10px">在「设置 → 可用经费」里修改这段内容</div></div>
     <div class="mf"><button class="btn" onclick="closeModal()">关闭</button>
       <button class="btn primary" onclick="openSettings()">去修改</button></div>`);
+}
+
+/* ── 自动更新 ── */
+async function refreshUpdateBanner(){
+  try{
+    const r = await api('/api/update/status');
+    const el = document.getElementById('updBanner');
+    if(!el) return;
+    if(r.pending){
+      el.style.display = 'flex';
+      document.getElementById('updText').textContent = '新版本 ' + (r.pending.latest || '') + ' 已下载，重启后生效';
+    } else {
+      el.style.display = 'none';
+    }
+    const btn = document.getElementById('updApplyBtn');
+    if(btn) btn.style.display = r.pending ? '' : 'none';
+  }catch(e){}
+}
+async function checkUpdate(){
+  const el = document.getElementById('updStatus');
+  if(el) el.textContent = '正在检查 GitHub…';
+  let r;
+  try{
+    r = await api('/api/update/check',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  }catch(e){
+    if(el) el.textContent = '检查失败：连不上';
+    toast('检查失败');
+    return;
+  }
+  if(!r.ok){
+    if(el) el.textContent = '检查失败：' + (r.error || '');
+    toast(r.error || '检查失败');
+    return;
+  }
+  if(r.has_update){
+    let msg = '发现新版本 ' + r.latest;
+    if(r.downloaded) msg += '，已下载';
+    else if(r.download_error) msg += '，下载失败：' + r.download_error;
+    if(el) el.textContent = msg;
+    toast(msg);
+    refreshUpdateBanner();
+  } else {
+    if(el) el.textContent = '已是最新版本（v' + (r.current || '') + '）';
+    toast('已是最新版本');
+  }
+}
+function applyUpdate(){
+  openModal(`<div class="mh">安装更新并重启</div>
+    <div class="mb"><div style="font-size:12.5px;line-height:1.9">程序会先退出，替换成新版本后再自动打开。<br>
+      <span class="muted">工作区里的数据（订单、发票、批次）不受影响。</span></div></div>
+    <div class="mf"><button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="doApplyUpdate()">开始更新</button></div>`);
+}
+async function doApplyUpdate(){
+  busy('正在更新：退出 → 替换 → 重启…');
+  try{
+    const r = await api('/api/update/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    if(!r.ok){ idle(); toast(r.error || '更新失败'); return; }
+  }catch(e){
+    // 服务在返回前退出也正常
+  }
+  setTimeout(waitRestart, 3000);
+}
+async function waitRestart(){
+  for(let i=0;i<45;i++){
+    await new Promise(res=>setTimeout(res,2000));
+    try{
+      const r = await fetch('/api/state',{cache:'no-store'});
+      if(r.ok){ location.reload(); return; }
+    }catch(e){}
+  }
+  document.body.innerHTML = '<div style="display:flex;height:100vh;align-items:center;justify-content:center;' +
+    'color:#6b7280;font-size:14px;text-align:center;line-height:2">更新完成，但页面没能自动回来。<br>请关闭本页，重新双击「启动.vbs」。</div>';
 }
 
 function openSys(kind){
@@ -2104,6 +2188,23 @@ function openSettings(){
       <input id="sAssetPrefix" value="${esc(S.settings.asset_prefix||'苑')}" placeholder="苑">
       <div class="muted" style="font-size:11px;margin-top:4px">资产登记那一步的备注 = 前缀 + 日期 + 批次序号，例如 苑20261130-1</div></div>
     <div class="field" style="border-top:1px solid var(--line);padding-top:14px">
+      <label>程序更新</label>
+      <div class="muted" style="font-size:11.5px;margin-bottom:6px">当前版本 v${esc(S.version||'')}</div>
+      <input id="sUpdateRepo" placeholder="用户名/仓库名，例如 YKL/xjtu-reimburse-helper"
+        value="${esc(S.settings.update_repo||'')}">
+      <select id="sUpdateMode" style="margin-top:6px">
+        <option value="auto" ${(S.settings.update_mode||'auto')==='auto'?'selected':''}>自动检查并下载（下次启动安装）</option>
+        <option value="manual" ${S.settings.update_mode==='manual'?'selected':''}>只手动检查</option>
+        <option value="off" ${S.settings.update_mode==='off'?'selected':''}>关闭</option>
+      </select>
+      <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+        <button class="btn sm" onclick="checkUpdate()">检查更新</button>
+        <button class="btn sm primary" id="updApplyBtn" style="display:none" onclick="applyUpdate()">立即安装并重启</button>
+      </div>
+      <div id="updStatus" class="muted" style="font-size:11.5px;margin-top:6px"></div>
+      <div class="muted" style="font-size:11px;margin-top:4px">只替换程序文件，工作区里的数据不动</div>
+    </div>
+    <div class="field" style="border-top:1px solid var(--line);padding-top:14px">
       <label style="color:var(--red)">数据清理（危险，不可撤销）</label>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
         <button class="btn sm danger" onclick="startReset('orders')">清空订单</button>
@@ -2127,10 +2228,13 @@ async function saveSettings(silent){
   S.settings.low=document.getElementById('sLow')?document.getElementById('sLow').value:S.settings.low;
   S.settings.funds=document.getElementById('sFunds')?document.getElementById('sFunds').value:S.settings.funds;
   S.settings.asset_prefix=document.getElementById('sAssetPrefix')?document.getElementById('sAssetPrefix').value:S.settings.asset_prefix;
+  S.settings.update_repo=document.getElementById('sUpdateRepo')?document.getElementById('sUpdateRepo').value.trim():S.settings.update_repo;
+  S.settings.update_mode=document.getElementById('sUpdateMode')?document.getElementById('sUpdateMode').value:(S.settings.update_mode||'auto');
   await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({settings:{theme:S.settings.theme,accent:S.settings.accent,
       taobao:S.settings.taobao,jd:S.settings.jd,asset:S.settings.asset,fixed:S.settings.fixed,low:S.settings.low,
-      funds:S.settings.funds,asset_prefix:S.settings.asset_prefix}})});
+      funds:S.settings.funds,asset_prefix:S.settings.asset_prefix,
+      update_repo:S.settings.update_repo,update_mode:S.settings.update_mode}})});
   applyTheme();
   if(!silent){ closeModal(); toast('设置已保存'); } else { openSettings(); }
 }
@@ -2170,7 +2274,6 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
-
 
 
 

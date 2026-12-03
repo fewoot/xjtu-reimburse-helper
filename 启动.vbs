@@ -14,13 +14,11 @@ If Not fso.FileExists(script) Then
   WScript.Quit 1
 End If
 
-cands = Array(sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe"), _
-              sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python312\pythonw.exe"), _
-              sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python311\pythonw.exe"), _
-              sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python310\pythonw.exe"), _
-              "C:\Python313\pythonw.exe", _
+cands = Array("E:\Python\pythonw.exe", _
               "C:\Python312\pythonw.exe", _
-              "C:\Python311\pythonw.exe")
+              "C:\Python311\pythonw.exe", _
+              sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python312\pythonw.exe"), _
+              sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python311\pythonw.exe"))
 
 pyw = "pythonw.exe"
 For i = 0 To UBound(cands)
