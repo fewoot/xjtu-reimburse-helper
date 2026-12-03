@@ -118,6 +118,25 @@ def invoice_file_name(info):
     return "%s_%s.pdf" % (short_name(info.get("seller")), amt)
 
 
+def invoice_label(item, seller=""):
+    """发票里的物品名：*电子元件*压电陶瓷蜂鸣 → 压电陶瓷蜂鸣。"""
+    s = (item or "").strip()
+    if "*" in s:
+        parts = [p for p in s.split("*") if p.strip()]
+        s = parts[-1] if parts else s
+    s = re.sub(r"\s*等\s*\d+\s*(项|件)\s*$", "", s).strip()
+    s = re.sub(r'[\\/:*?"<>|\r\n\t]', "", s).strip()
+    if not s:
+        s = short_name(seller)
+    return s[:14]
+
+
+def amount_text(v):
+    """345.30 → 345.3；330.00 → 330。"""
+    s = ("%.2f" % (v or 0)).rstrip("0").rstrip(".")
+    return s or "0"
+
+
 MATERIAL_RULES = {
     "approval_low": (["低值耐用品", "入库/出库登记单", "入库登记单", "记账单编号"], "低耐值审批表（材料入库登记单）"),
     "approval_high": (["高值材料审批表"], "高值材料审批表"),
@@ -1272,7 +1291,8 @@ class Handler(BaseHTTPRequestHandler):
                 bak = _uniq_path(os.path.join(backup_dir, os.path.basename(r["file_path"])))
                 shutil.copy2(r["file_path"], bak)
                 new_path = move_file(r["file_path"], inv_dir, record=moves,
-                                     newname="%d_%s" % (idx, os.path.basename(r["file_path"])))
+                                     newname="%d-%s-%s元.pdf" % (idx, invoice_label(r["item"], r["seller"]),
+                                                                 amount_text(r["total"])))
                 conn.execute("UPDATE invoices SET file_path=?, file=? WHERE id=?",
                              (new_path, os.path.basename(new_path), r["id"]))
             conn.execute("UPDATE invoices SET state='batched', batch_id=? WHERE id=?", (bid, r["id"]))

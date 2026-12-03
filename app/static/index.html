@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -262,7 +262,7 @@
         <img src="logo.png" alt="" onerror="document.getElementById('logo').classList.add('nofile');this.remove();">
         <span class="fb">交大</span>
       </div>
-      <div class="txt"><b>YKL西交报销助手</b><span>beta 0.1 · 报销辅助软件</span></div>
+      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.3.2 · 报销辅助软件</span></div>
     </div>
 
     <div class="flow">
@@ -416,6 +416,8 @@ async function bootstrap(){
   S.counts = st.counts; S.settings = st.settings; S.root = st.root; S.work = st.work;
   S.dirs = st.dirs || {}; S.arrivedTotal = st.arrived_total; S.arrivedPay = st.arrived_pay || 0;
   S.version = st.version || '';
+  const vc = document.getElementById('verChip');
+  if(vc && S.version) vc.textContent = 'v' + S.version + ' · 报销辅助软件';
   applySorts(st.settings);
   document.getElementById('rootChip').textContent = S.work || S.root;
   applyTheme();
@@ -2298,6 +2300,7 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
+
 
 
 
