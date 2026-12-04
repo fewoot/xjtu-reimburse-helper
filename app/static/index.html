@@ -210,6 +210,13 @@
     padding:10px 14px;border-radius:12px;box-shadow:0 12px 30px rgba(0,0,0,.25);font-size:13px;max-width:92vw;}
   #updBanner .btn.sm{background:#1f2937;border-color:#374151;color:#f9fafb;}
   #updBanner .btn.primary{background:var(--primary);border-color:var(--primary);}
+  .tablewrap{overflow-x:auto;margin:0 -2px;}
+  .orders-tb{min-width:1150px;}
+  .orders-tb th,.orders-tb td{padding:8px 7px;}
+  .orders-tb th{white-space:normal;line-height:1.35;}
+  .orders-tb .nowrap{white-space:nowrap;}
+  .orders-tb .btn.sm{padding:3px 7px;font-size:11px;}
+  .prod .lnk{font-size:10.5px;color:var(--primary);margin-left:4px;text-decoration:none;}
   .mask{position:fixed;inset:0;background:rgba(17,24,39,.42);display:none;align-items:center;justify-content:center;z-index:70;}
   .mask.show{display:flex;}
   .modal{background:var(--panel);border-radius:12px;width:520px;max-width:92vw;max-height:86vh;overflow:auto;
@@ -262,7 +269,7 @@
         <img src="logo.png" alt="" onerror="document.getElementById('logo').classList.add('nofile');this.remove();">
         <span class="fb">交大</span>
       </div>
-      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.3.2 · 报销辅助软件</span></div>
+      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.3.3 · 报销辅助软件</span></div>
     </div>
 
     <div class="flow">
@@ -520,7 +527,8 @@ function itemTitle(o){
 }
 function shortBatch(s){
   if(!s) return '—';
-  return String(s).replace(/^\d{4}-/, '');
+  const t = String(s).replace(/^\d{4}-/, '');      // 去掉年份
+  return t.replace(/:(\d{2})$/, '');                // 去掉秒
 }
 
 function vOrders(){
@@ -551,38 +559,41 @@ function vOrders(){
       <button class="btn sm" onclick="manualOrder()">手动录入</button>
       <button class="btn sm primary" onclick="pickOrderFile()">导入订单</button>
     </div>
-    <table><thead><tr>
-      <th style="width:40px"><input class="ck" type="checkbox" ${allSel?'checked':''} onchange="toggleAllOrders(this.checked)"></th>
-      <th>平台</th><th>订单号</th><th>下单</th><th>店铺</th><th>商品</th>
-      <th class="num">合计</th><th class="num">发票款差价</th><th class="num">发票款项</th><th>链接</th><th>导入批次</th>
-      <th style="width:130px">备注</th><th style="width:250px">操作</th></tr></thead>
+    <div class="tablewrap"><table class="orders-tb"><thead><tr>
+      <th style="width:34px"><input class="ck" type="checkbox" ${allSel?'checked':''} onchange="toggleAllOrders(this.checked)"></th>
+      <th style="width:56px">平台</th><th style="width:138px">订单号</th><th style="width:52px">下单</th>
+      <th style="width:104px">店铺</th><th>商品</th>
+      <th class="num" style="width:88px">合计</th><th class="num" style="width:80px">发票款差价</th>
+      <th class="num" style="width:80px">发票款项</th><th style="width:92px">导入批次</th>
+      <th style="width:110px">备注</th><th style="width:186px">操作</th></tr></thead>
       <tbody>${list.length? list.map(o=>{
         const total=(o.paid||0)+(o.freight||0)+(o.adj||0);
         const sel=S.selOrders.has(o.id);
         return `<tr class="${sel?'sel':''}">
         <td><input class="ck" type="checkbox" ${sel?'checked':''} onchange="toggleOrderSel(${o.id},this.checked)"></td>
         <td><span class="chip ${o.platform==='淘宝'?'c-amber':o.platform==='京东'?'c-red':'c-gray'}">${esc(o.platform)}</span></td>
-        <td class="mono" style="font-size:11.5px">${esc(o.order_no)}</td>
-        <td class="mono">${esc((o.order_time||'').slice(5,10))}</td>
+        <td class="mono nowrap" style="font-size:11px">${esc(o.order_no)}</td>
+        <td class="mono nowrap">${esc((o.order_time||'').slice(5,10))}</td>
         <td style="font-size:12px">${esc(o.shop)}</td>
-        <td><div class="prod" title="${esc(itemTitle(o))}">${esc(o.item)}<div class="sp">${esc(o.spec)} · ${o.qty} 件</div></div></td>
-        <td class="num mono" style="font-weight:600">${money(total)}</td>
-        <td class="num"><input class="notein" style="width:76px;text-align:right" placeholder="0"
+        <td><div class="prod" title="${esc(itemTitle(o))}">${esc(o.item)}
+            ${o.link?`<a class="lnk" href="${esc(o.link)}" target="_blank" rel="noopener">商品页</a>`:''}
+            <div class="sp">${esc(o.spec)} · ${o.qty} 件</div></div></td>
+        <td class="num mono nowrap" style="font-weight:600">${money(total)}</td>
+        <td class="num"><input class="notein" style="width:66px;text-align:right" placeholder="0"
              value="${o.tax_diff?o.tax_diff:''}"
              title="多开发票时另补给商家的税差，算进你的实际支出"
              onchange="saveTaxDiff(${o.id}, this.value)"></td>
-        <td class="num"><input class="notein" style="width:82px;text-align:right" placeholder="= 实付"
+        <td class="num"><input class="notein" style="width:70px;text-align:right" placeholder="= 实付"
              value="${o.invoice_amount!=null?o.invoice_amount:''}"
              title="和商家商量好开多少票；留空就按实付算"
              onchange="saveInvoiceAmount(${o.id}, this.value)"></td>
-        <td>${o.link?`<a href="${esc(o.link)}" target="_blank" rel="noopener" class="chip c-blue" style="text-decoration:none">去商品页</a>`:'<span class="muted">—</span>'}</td>
-        <td class="mono muted" style="font-size:11px;white-space:nowrap">${esc(shortBatch(o.import_batch))}</td>
-        <td><input class="notein" placeholder="点这里写备注" value="${esc(o.note||'')}"
+        <td class="mono muted nowrap" style="font-size:11px" title="${esc(o.import_batch||'')}">${esc(shortBatch(o.import_batch))}</td>
+        <td><input class="notein" style="width:100%" placeholder="点这里写备注" value="${esc(o.note||'')}"
              onchange="saveNote(${o.id}, this.value)"></td>
-        <td style="white-space:nowrap"><button class="btn sm" onclick="showInvoiceInfo('${esc(o.order_no)}')">此订单开票</button>
+        <td class="nowrap"><button class="btn sm" onclick="showInvoiceInfo('${esc(o.order_no)}')">此订单开票</button>
           <button class="btn sm" onclick="orderAction(${o.id},'void')">无法报销</button>
           <button class="btn sm danger" onclick="orderAction(${o.id},'delete')">删除</button></td>
-      </tr>`;}).join('') : '<tr><td colspan="13" class="empty">没有待开票的订单，先导入一份导出文件</td></tr>'}</tbody></table>
+      </tr>`;}).join('') : '<tr><td colspan="12" class="empty">没有待开票的订单，先导入一份导出文件</td></tr>'}</tbody></table></div>
   </div>`;
 }
 
@@ -1618,10 +1629,10 @@ const INVOICE_INFO = [
 ].join('\n');
 
 function assetNote(b){
-  const pre = (S.settings && S.settings.asset_prefix) || '苑';
+  const pre = (S.settings && S.settings.asset_prefix) || '姓';
   const m = String(b.id||'').match(/^(\d{4})-(\d{2})-(\d{2})-(\d+)$/);
   if(!m) return pre + String(b.id||'');
-  return pre + m[1] + m[2] + m[3] + '-' + m[4];
+  return pre + m[1].slice(2) + m[2] + m[3] + '-' + m[4];   // 2026-12-03-1 → 姓261203-1
 }
 function copyBlock(label, value){
   const v = String(value);
@@ -1992,8 +2003,14 @@ function askReasonOk(){
   closeModal();
   if(cb) cb(v);
 }
-document.getElementById('mask').addEventListener('click', e=>{
-  if(e.target.id==='mask' && modalDismiss) closeModal();
+/* 只有「在遮罩上按下、又在遮罩上松开」才算关；从弹窗里拖出去松开不算 */
+let _maskPress = false;
+const _maskEl = document.getElementById('mask');
+_maskEl.addEventListener('mousedown', e=>{ _maskPress = (e.target === _maskEl); });
+_maskEl.addEventListener('touchstart', e=>{ _maskPress = (e.target === _maskEl); }, {passive:true});
+_maskEl.addEventListener('click', e=>{
+  if(modalDismiss && _maskPress && e.target === _maskEl) closeModal();
+  _maskPress = false;
 });
 
 /* 文件选择与上传 */
@@ -2300,6 +2317,7 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
+
 
 
 

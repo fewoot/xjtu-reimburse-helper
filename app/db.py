@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """SQLite 数据层：建库、建表、常用查询。"""
 import os
 import sqlite3
@@ -126,11 +126,11 @@ DEFAULT_SETTINGS = {
     "stat_sort": "date",
     "taobao": "https://buyertrade.taobao.com/trade/itemlist/list_bought_items.htm",
     "jd": "https://order.jd.com/center/list.action",
-    "asset": "https://zc.xjtu.edu.cn",
-    "fixed": "https://zc.xjtu.edu.cn",
-    "low": "https://zc.xjtu.edu.cn",
-    "funds": "",
-    "asset_prefix": "苑",
+    "asset": "https://jdcw.xjtu.edu.cn/",
+    "fixed": "https://gzc.xjtu.edu.cn/",
+    "low": "https://gzc.xjtu.edu.cn/",
+    "funds": '03113100000225-彭军-52175248结余-强静电粘附的微结构履带材料\n11303226010722-青年拔尖人才——彭军(2026年)\n31111000000514-彭军-52175248-强静电粘附\n31119000000024-彭军-GYKP014-国家青年人\n31176400000109-彭军-JZM-202511013-***检测\n32111000001062-彭军-20251081-GIS深腔\n32111000001333-彭军-202607272-智能检测机\n32131000000485-彭军-J202511003-发动机维修\n32131000000486-彭军-J202511004-原位检测爬\n71211226010722-青年拔尖人才-彭军(2026年)',
+    "asset_prefix": "姓",
     "update_repo": "",
     "update_mode": "auto",
     "update_last_check": "",
@@ -233,6 +233,24 @@ def init_db():
         conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('freight_fixed','1')")
     for k, v in DEFAULT_SETTINGS.items():
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, str(v)))
+    # 老库里的旧默认值（学校系统网址 / 经费 / 前缀）升级一次
+    mig = conn.execute("SELECT value FROM settings WHERE key='defaults_v2'").fetchone()
+    if not mig:
+        old_asset = ("", "https://zc.xjtu.edu.cn", "https://zc.xjtu.edu.cn/")
+        for key, newval in (("asset", DEFAULT_SETTINGS["asset"]),
+                            ("fixed", DEFAULT_SETTINGS["fixed"]),
+                            ("low", DEFAULT_SETTINGS["low"])):
+            row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            if row is None or (row["value"] or "").strip() in old_asset:
+                conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (key, newval))
+        row = conn.execute("SELECT value FROM settings WHERE key='funds'").fetchone()
+        if row is None or not (row["value"] or "").strip():
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('funds',?)",
+                         (DEFAULT_SETTINGS["funds"],))
+        row = conn.execute("SELECT value FROM settings WHERE key='asset_prefix'").fetchone()
+        if row is None or (row["value"] or "").strip() in ("", "苑"):
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('asset_prefix','姓')")
+        conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('defaults_v2','1')")
     conn.commit()
     try:
         row = conn.execute("SELECT value FROM settings WHERE key='trash_days'").fetchone()
