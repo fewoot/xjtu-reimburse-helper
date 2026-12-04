@@ -95,6 +95,10 @@ CREATE TABLE IF NOT EXISTS attachments(
   batch_id TEXT, name TEXT, path TEXT, size INTEGER, kind TEXT, created_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS invoice_orders(
+  invoice_id INTEGER, order_line_id INTEGER, PRIMARY KEY(invoice_id, order_line_id)
+);
+
 CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts TEXT, action TEXT, detail TEXT
@@ -131,7 +135,8 @@ DEFAULT_SETTINGS = {
     "low": "https://gzc.xjtu.edu.cn/",
     "funds": "",
     "asset_prefix": "姓",
-    "update_repo": "",
+    "update_repo": "fewoot/xjtu-reimburse-helper",
+    "update_proxy": "",
     "update_mode": "auto",
     "update_last_check": "",
     "buyer_name": "西安交通大学",
@@ -409,6 +414,7 @@ def batch_dict(conn, row):
     b["count"] = conn.execute("SELECT COUNT(*) c FROM invoices WHERE batch_id=?", (b["id"],)).fetchone()["c"]
     b["diff"] = round((b["inv_total"] or 0) - (b["pay"] or 0), 2)
     return b
+
 
 
 

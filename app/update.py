@@ -9,7 +9,7 @@ import sys
 import time
 import urllib.request
 
-APP_VERSION = "0.3.4"
+APP_VERSION = "0.3.5"
 GITHUB_API = "https://api.github.com/repos/%s/releases/latest"
 UA = {"User-Agent": "xjtu-reimburse-helper", "Accept": "application/vnd.github+json"}
 
@@ -26,20 +26,31 @@ def is_newer(latest, current=APP_VERSION):
     return norm(latest) > norm(current)
 
 
-def _get_json(url, timeout=8):
+def _opener(proxy=""):
+    handlers = []
+    if proxy:
+        p = str(proxy).strip()
+        if p and "://" not in p:
+            p = "http://" + p
+        handlers.append(urllib.request.ProxyHandler({"http": p, "https": p}))
+    return urllib.request.build_opener(*handlers)
+
+
+def _get_json(url, timeout=8, proxy=""):
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _opener(proxy).open(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
-def check(repo, timeout=8):
+def check(repo, timeout=8, proxy=""):
     repo = (repo or "").strip().strip("/")
     if "/" not in repo:
         return {"ok": False, "error": "还没填仓库地址（格式：用户名/仓库名）"}
     try:
-        data = _get_json(GITHUB_API % repo, timeout)
+        data = _get_json(GITHUB_API % repo, timeout, proxy)
     except Exception as e:
-        return {"ok": False, "error": "连不上 GitHub：%s" % e}
+        hint = "（已走代理 %s）" % proxy if proxy else "（可以填代理端口再试）"
+        return {"ok": False, "error": "连不上 GitHub：%s %s" % (e, hint)}
 
     tag = data.get("tag_name") or data.get("name") or ""
     assets = [a for a in (data.get("assets") or []) if str(a.get("name", "")).lower().endswith(".zip")]
@@ -104,12 +115,12 @@ def clear_pending(work):
             pass
 
 
-def download(info, work, timeout=120):
+def download(info, work, timeout=120, proxy=""):
     _, meta, pkg = pending_paths(work)
     os.makedirs(pending_dir(work), exist_ok=True)
     req = urllib.request.Request(info["download_url"], headers={"User-Agent": UA["User-Agent"]})
     tmp = pkg + ".part"
-    with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, "wb") as f:
+    with _opener(proxy).open(req, timeout=timeout) as r, open(tmp, "wb") as f:
         shutil.copyfileobj(r, f)
     if os.path.getsize(tmp) < 1024:
         os.remove(tmp)
@@ -141,6 +152,7 @@ def spawn_updater(app_root, port):
     subprocess.Popen([exe, dst, str(os.getpid()), app_root, str(port)],
                      cwd=app_root, close_fds=True, creationflags=flags,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
 
 
 

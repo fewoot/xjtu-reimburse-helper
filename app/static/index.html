@@ -269,7 +269,7 @@
         <img src="icon.png" alt="" onerror="document.getElementById('logo').classList.add('nofile');this.remove();">
         <span class="fb">交大</span>
       </div>
-      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.3.4 · 报销辅助软件</span></div>
+      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.3.5 · 报销辅助软件</span></div>
     </div>
 
     <div class="flow">
@@ -1441,13 +1441,54 @@ async function pickOrder(invId){
     const tb = Math.abs(((b.paid||0)+(b.freight||0)+(b.adj||0)) - (inv.total||0));
     return ta - tb;
   });
-  openModal(`<div class="mh">自己对应 · 发票 ${money(inv.total||0)}</div>
-    <div class="mb"><div class="muted" style="font-size:11.5px;margin-bottom:9px">按金额接近程度排序</div>
-    ${list.length? list.map(o=>{const t=(o.paid||0)+(o.freight||0)+(o.adj||0);
-      return `<div class="pick" onclick="doMatch(${invId},${o.id},'${esc(o.order_no)}')">
-        <div class="m"><b>${esc(o.item)}</b><span>${esc(o.shop)} · ${esc(o.order_no)} · ${esc((o.order_time||'').slice(0,10))}</span></div>
-        <div class="mono">${money(t)}</div></div>`;}).join('') : '<div class="empty">还没有待开票订单</div>'}
-    </div><div class="mf"><button class="btn" onclick="closeModal()">取消</button></div>`);
+  S._pick = { invId: invId, total: inv.total || 0, sel: new Set(), items: list };
+  openModal(`<div class="mh">对应订单 · 发票 ${money(inv.total||0)}</div>
+    <div class="mb">
+      <div class="muted" style="font-size:11.5px;margin-bottom:9px">
+        按金额接近程度排序。<b>可以多选</b>：商家把几笔订单开成一张票时，把这几单都勾上。
+      </div>
+      <div id="pickList">${list.length? list.map(o=>{
+        const t=(o.paid||0)+(o.freight||0)+(o.adj||0);
+        return `<label class="pick" style="cursor:pointer">
+          <input class="ck" type="checkbox" data-oid="${o.id}" data-amt="${t}" onchange="togglePick(this)">
+          <div class="m"><b>${esc(o.item)}</b><span>${esc(o.shop)} · ${esc(o.order_no)} · ${esc((o.order_time||'').slice(0,10))}</span></div>
+          <div class="mono">${money(t)}</div></label>`;}).join('') : '<div class="empty">还没有待开票订单</div>'}
+      </div>
+      <div style="margin-top:10px;font-size:12.5px">已选 <b id="pickN">0</b> 单 · 合计 <b id="pickSum">¥0.00</b> <span id="pickDiff" class="muted"></span></div>
+    </div>
+    <div class="mf"><button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="confirmPick()">确定对应</button></div>`);
+}
+function togglePick(cb){
+  const p = S._pick; if(!p) return;
+  const id = Number(cb.dataset.oid);
+  if(cb.checked) p.sel.add(id); else p.sel.delete(id);
+  let sum = 0;
+  document.querySelectorAll('#pickList input[data-oid]').forEach(el=>{
+    if(el.checked) sum += Number(el.dataset.amt)||0;
+  });
+  document.getElementById('pickN').textContent = p.sel.size;
+  document.getElementById('pickSum').textContent = money(sum);
+  const d = sum - p.total;
+  const el = document.getElementById('pickDiff');
+  if(p.sel.size === 0){ el.textContent = ''; el.className = 'muted'; }
+  else if(Math.abs(d) <= 0.05){ el.textContent = '· 和发票金额一致'; el.className = 'chip c-green'; }
+  else { el.textContent = '· 和发票差 ' + (d>0?'+':'') + d.toFixed(2); el.className = 'chip c-amber'; }
+}
+async function confirmPick(){
+  const p = S._pick; if(!p) return;
+  const ids = [...p.sel];
+  if(!ids.length){ toast('先勾选订单'); return; }
+  if(ids.length === 1){
+    const o = p.items.find(x=>x.id === ids[0]);
+    await doMatch(p.invId, ids[0], o ? o.order_no : '');
+    return;
+  }
+  const r = await api('/api/invoices/'+p.invId+'/match',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({order_line_ids: ids})});
+  closeModal();
+  if(!r.ok){ toast(r.error||'失败'); return; }
+  await go('inbox'); toast('已把 '+ids.length+' 个订单对应到这张发票');
 }
 async function doMatch(invId,lineId,no){
   const r=await api('/api/invoices/'+invId+'/match',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -1914,6 +1955,7 @@ function orderDetailHtml(i, diffVal){
   const pay = i.order_pay != null ? i.order_pay : null;
   const rows = [
     ['订单号', `<span class="mono">${esc(i.order_no||'')}</span>`],
+    ...(i.order_multi ? [['合并', `<span class="chip c-blue">共 ${i.order_multi} 单</span>`]] : []),
     ['平台 / 店铺', `${esc(i.order_platform||'')} · ${esc(i.order_shop||'')}`],
     ['商品', esc(i.order_item||'')],
     ['规格', esc(i.order_spec||'—')],
@@ -2235,7 +2277,12 @@ function openSettings(){
       <div class="muted" style="font-size:11.5px;margin-bottom:6px">当前版本 v${esc(S.version||'')}</div>
       <input id="sUpdateRepo" placeholder="用户名/仓库名，例如 YKL/xjtu-reimburse-helper"
         value="${esc(S.settings.update_repo||'')}">
-      <select id="sUpdateMode" style="margin-top:6px">
+      <div class="muted" style="font-size:11px;margin-top:4px">发布页：<a href="https://github.com/fewoot/xjtu-reimburse-helper"
+        target="_blank" rel="noopener">github.com/fewoot/xjtu-reimburse-helper</a>（上面可以下载最新压缩包）</div>
+      <input id="sUpdateProxy" placeholder="代理端口（可选），例如 127.0.0.1:7890"
+        value="${esc(S.settings.update_proxy||'')}" style="margin-top:8px">
+      <div class="muted" style="font-size:11px;margin-top:4px">连不上 GitHub 时，把 VPN 的 HTTP 代理端口填这里</div>
+      <select id="sUpdateMode" style="margin-top:8px">
         <option value="auto" ${(S.settings.update_mode||'auto')==='auto'?'selected':''}>自动检查并下载（下次启动安装）</option>
         <option value="manual" ${S.settings.update_mode==='manual'?'selected':''}>只手动检查</option>
         <option value="off" ${S.settings.update_mode==='off'?'selected':''}>关闭</option>
@@ -2272,12 +2319,14 @@ async function saveSettings(silent){
   S.settings.funds=document.getElementById('sFunds')?document.getElementById('sFunds').value:S.settings.funds;
   S.settings.asset_prefix=document.getElementById('sAssetPrefix')?document.getElementById('sAssetPrefix').value:S.settings.asset_prefix;
   S.settings.update_repo=document.getElementById('sUpdateRepo')?document.getElementById('sUpdateRepo').value.trim():S.settings.update_repo;
+  S.settings.update_proxy=document.getElementById('sUpdateProxy')?document.getElementById('sUpdateProxy').value.trim():S.settings.update_proxy;
   S.settings.update_mode=document.getElementById('sUpdateMode')?document.getElementById('sUpdateMode').value:(S.settings.update_mode||'auto');
   await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({settings:{theme:S.settings.theme,accent:S.settings.accent,
       taobao:S.settings.taobao,jd:S.settings.jd,asset:S.settings.asset,fixed:S.settings.fixed,low:S.settings.low,
       funds:S.settings.funds,asset_prefix:S.settings.asset_prefix,
-      update_repo:S.settings.update_repo,update_mode:S.settings.update_mode}})});
+      update_repo:S.settings.update_repo,update_mode:S.settings.update_mode,
+      update_proxy:S.settings.update_proxy}})});
   applyTheme();
   if(!silent){ closeModal(); toast('设置已保存'); } else { openSettings(); }
 }
@@ -2317,6 +2366,7 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
+
 
 
 

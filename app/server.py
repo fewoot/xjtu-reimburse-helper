@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """西交报销助手 · 本地服务（只用标准库 http.server）"""
 import json
 import os
@@ -207,6 +207,88 @@ def build_checks(rows, inv_total, category=""):
         checks.append({"key": "invoice_audit", "label": "官方发票审核单",
                        "hint": "单批 ≥ 1 万元（或发票没过学校系统），要官方审核单", "stage": "submit"})
     return checks
+
+
+def invoice_order_ids(conn, inv_id):
+    """这张发票核对了哪些订单（可能多个）。"""
+    rows = conn.execute("SELECT order_line_id FROM invoice_orders WHERE invoice_id=? ORDER BY order_line_id",
+                        (inv_id,)).fetchall()
+    ids = [r["order_line_id"] for r in rows if r["order_line_id"]]
+    if not ids:
+        inv = conn.execute("SELECT order_line_id FROM invoices WHERE id=?", (inv_id,)).fetchone()
+        if inv and inv["order_line_id"]:
+            ids = [inv["order_line_id"]]
+    return ids
+
+
+def _attach_multi_info(conn, d):
+    """一张票对了多张订单时，把订单号和合计实付换成合计值。"""
+    try:
+        ids = invoice_order_ids(conn, d["id"])
+    except Exception:
+        return d
+    if len(ids) > 1:
+        ph = ",".join("?" * len(ids))
+        rows = conn.execute("SELECT * FROM order_lines WHERE id IN (%s) ORDER BY id" % ph, ids).fetchall()
+        if rows:
+            d["order_multi"] = len(ids)
+            nos = [(r["order_no"] or ("手动%s" % r["id"])) for r in rows]
+            d["order_no"] = nos[0] + (" 等 %d 单" % len(rows) if len(rows) > 1 else "")
+            d["order_pay"] = round(sum(line_pay(r) for r in rows), 2)
+            d["order_shop"] = rows[0]["shop"]
+            d["order_item"] = "%s 等 %d 单" % (rows[0]["item"], len(rows))
+    return d
+
+
+def link_multi(conn, inv_id, line_ids, reason="", kind="manual"):
+    """一张发票对多个订单：多张订单金额之和应该和发票差不多。"""
+    inv = conn.execute("SELECT * FROM invoices WHERE id=?", (inv_id,)).fetchone()
+    if not inv:
+        raise ValueError("发票不存在")
+    lines = []
+    for lid in line_ids:
+        l = conn.execute("SELECT * FROM order_lines WHERE id=?", (int(lid),)).fetchone()
+        if l:
+            lines.append(l)
+    if not lines:
+        raise ValueError("没选订单")
+    conn.execute("DELETE FROM invoice_orders WHERE invoice_id=?", (inv_id,))
+    for l in lines:
+        conn.execute("INSERT OR IGNORE INTO invoice_orders(invoice_id, order_line_id) VALUES(?,?)",
+                     (inv_id, l["id"]))
+    conn.execute("UPDATE invoices SET state='matched', order_line_id=?, match_reason=?, match_type=?"
+                 " WHERE id=?", (lines[0]["id"], reason, kind, inv_id))
+    for l in lines:
+        conn.execute("UPDATE order_lines SET state='invoiced', invoice_id=? WHERE id=?", (inv_id, l["id"]))
+    db.log_event(conn, "match_multi", {"invoice": inv["no"], "orders": [l["order_no"] for l in lines]})
+    conn.commit()
+
+
+def _recompute_line_states(conn, ids):
+    for lid in ids:
+        line = conn.execute("SELECT * FROM order_lines WHERE id=?", (lid,)).fetchone()
+        if not line:
+            continue
+        done = invoiced_sum(conn, lid)
+        if done >= line_match_amount(line) - 0.05:
+            st = "invoiced"
+        elif done > 0.05:
+            st = "partial"
+        else:
+            st = "open"
+        last = conn.execute("SELECT id FROM invoices WHERE order_line_id=? ORDER BY id DESC LIMIT 1",
+                            (lid,)).fetchone()
+        conn.execute("UPDATE order_lines SET state=?, invoice_id=? WHERE id=?",
+                     (st, last["id"] if last else None, lid))
+
+
+def _unlink_invoice_orders(conn, inv_id, ids=None):
+    """删发票/退回时，把关联的订单重新算状态。"""
+    if ids is None:
+        ids = invoice_order_ids(conn, inv_id)
+    conn.execute("DELETE FROM invoice_orders WHERE invoice_id=?", (inv_id,))
+    _recompute_line_states(conn, ids)
+    return ids
 
 
 def _move_to_unreimb(conn, inv):
@@ -528,7 +610,7 @@ class Handler(BaseHTTPRequestHandler):
                                 d["suggest_item"] = line["item"]
                                 d["suggest_pay"] = round((line["paid"] or 0) + (line["freight"] or 0) + (line["adj"] or 0), 2)
                                 d["suggest_reason"] = why
-                    items.append(d)
+                    items.append(_attach_multi_info(conn, d))
                 return self._json({"ok": True, "items": items})
             if path == "/api/batches":
                 rows = conn.execute("SELECT * FROM batches ORDER BY date DESC, id DESC").fetchall()
@@ -539,7 +621,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not row:
                     return self._json({"ok": False, "error": "批次不存在"}, 404)
                 b = db.batch_dict(conn, row)
-                b["invoices"] = [dict(r) for r in conn.execute(
+                b["invoices"] = [_attach_multi_info(conn, dict(r)) for r in conn.execute(
                     "SELECT i.*, l.order_no AS order_no, l.shop AS order_shop, l.item AS order_item, "
                     "l.spec AS order_spec, l.order_time AS order_time, l.link AS order_link, "
                     "l.note AS order_note, l.paid AS order_paid, l.freight AS order_freight, "
@@ -615,12 +697,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/update/check":
                 repo = _setting(conn, "update_repo", "")
-                res = update_mod.check(repo)
+                proxy = _setting(conn, "update_proxy", "")
+                res = update_mod.check(repo, proxy=proxy)
                 _set_setting(conn, "update_last_check", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
                 conn.commit()
                 if res.get("ok") and res.get("has_update"):
                     try:
-                        update_mod.download(res, db.WORK)
+                        update_mod.download(res, db.WORK, proxy=proxy)
                         res["downloaded"] = True
                     except Exception as e:
                         res["downloaded"] = False
@@ -689,7 +772,7 @@ class Handler(BaseHTTPRequestHandler):
                     inv = conn.execute("SELECT * FROM invoices WHERE id=?", (inv_id,)).fetchone()
                     if not inv:
                         return self._json({"ok": False, "error": "发票不存在"})
-                    line_id = inv["order_line_id"]
+                    line_ids = invoice_order_ids(conn, inv_id)
                     if inv["file_path"] and os.path.isfile(inv["file_path"]):
                         d = os.path.join(db.DIRS["trash"], "删除发票_%s" % datetime.now().strftime("%Y%m%d_%H%M%S"))
                         os.makedirs(d, exist_ok=True)
@@ -698,20 +781,7 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
                     conn.execute("DELETE FROM invoices WHERE id=?", (inv_id,))
-                    if line_id:
-                        line = conn.execute("SELECT * FROM order_lines WHERE id=?", (line_id,)).fetchone()
-                        if line:
-                            done = invoiced_sum(conn, line_id)
-                            if done >= line_match_amount(line) - 0.05:
-                                state = "invoiced"
-                            elif done > 0.05:
-                                state = "partial"
-                            else:
-                                state = "open"
-                            last = conn.execute("SELECT id FROM invoices WHERE order_line_id=? ORDER BY id DESC LIMIT 1",
-                                                (line_id,)).fetchone()
-                            conn.execute("UPDATE order_lines SET state=?, invoice_id=? WHERE id=?",
-                                         (state, last["id"] if last else None, line_id))
+                    _unlink_invoice_orders(conn, inv_id, line_ids)
                     conn.commit()
                     db.log_event(conn, "delete_invoice", {"no": inv["no"]})
                     return self._json({"ok": True})
@@ -722,6 +792,14 @@ class Handler(BaseHTTPRequestHandler):
                     conn.commit()
                     return self._json({"ok": True})
                 if action == "match":
+                    multi = data.get("order_line_ids") or []
+                    if len(multi) > 1:
+                        reason = data.get("reason") or "合并 %d 个订单" % len(multi)
+                        try:
+                            link_multi(conn, inv_id, multi, reason, "manual")
+                        except Exception as e:
+                            return self._json({"ok": False, "error": str(e)})
+                        return self._json({"ok": True, "multi": len(multi)})
                     line_id = data.get("order_line_id")
                     manual = bool(line_id)
                     if not line_id:
@@ -847,27 +925,16 @@ class Handler(BaseHTTPRequestHandler):
                                 shutil.move(d, _uniq_path(os.path.join(trash_dir, bid)))
                             except Exception:
                                 pass
-                    line_ids = {i["order_line_id"] for i in invs if i["order_line_id"]}
+                    line_ids = set()
+                    for i in invs:
+                        line_ids.update(invoice_order_ids(conn, i["id"]))
+                        conn.execute("DELETE FROM invoice_orders WHERE invoice_id=?", (i["id"],))
                     conn.execute("DELETE FROM invoices WHERE batch_id=?", (bid,))
                     conn.execute("DELETE FROM batch_steps WHERE batch_id=?", (bid,))
                     conn.execute("DELETE FROM batch_checks WHERE batch_id=?", (bid,))
                     conn.execute("DELETE FROM attachments WHERE batch_id=?", (bid,))
                     conn.execute("DELETE FROM batches WHERE id=?", (bid,))
-                    for lid in line_ids:
-                        line = conn.execute("SELECT * FROM order_lines WHERE id=?", (lid,)).fetchone()
-                        if not line:
-                            continue
-                        done = invoiced_sum(conn, lid)
-                        if done >= line_match_amount(line) - 0.05:
-                            st = "invoiced"
-                        elif done > 0.05:
-                            st = "partial"
-                        else:
-                            st = "open"
-                        last = conn.execute("SELECT id FROM invoices WHERE order_line_id=? ORDER BY id DESC LIMIT 1",
-                                            (lid,)).fetchone()
-                        conn.execute("UPDATE order_lines SET state=?, invoice_id=? WHERE id=?",
-                                     (st, last["id"] if last else None, lid))
+                    _recompute_line_states(conn, line_ids)
                     conn.commit()
                     db.log_event(conn, "destroy_batch", {"batch": bid, "invoices": [i["no"] for i in invs]})
                     return self._json({"ok": True, "destroyed": len(invs)})
@@ -892,6 +959,7 @@ class Handler(BaseHTTPRequestHandler):
                     conn.execute("UPDATE invoices SET state='dropped', batch_id=NULL, note=CASE WHEN ?<>'' THEN ? ELSE note END"
                                  " WHERE id=?", (note, note, inv_id))
                     _move_to_unreimb(conn, inv)
+                    _recompute_line_states(conn, invoice_order_ids(conn, inv_id))
                     self.recalc_batch(conn, bid)
                     conn.commit()
                     db.log_event(conn, "batch_remove_invoice", {"batch": bid, "no": inv["no"], "note": note})
@@ -1039,17 +1107,19 @@ class Handler(BaseHTTPRequestHandler):
         pay = 0.0
         freight = adj = 0.0
         seen = set()
-        for inv in conn.execute("SELECT order_line_id,total FROM invoices WHERE batch_id=?", (bid,)).fetchall():
-            if inv["order_line_id"]:
-                if inv["order_line_id"] in seen:
-                    continue          # 同一订单的多张发票，实付只算一次
-                seen.add(inv["order_line_id"])
-                l = conn.execute("SELECT * FROM order_lines WHERE id=?", (inv["order_line_id"],)).fetchone()
-                if l:
-                    pay += line_pay(l)
-                    freight += l["freight"] or 0
-                    adj += l["adj"] or 0
-                    continue
+        for inv in conn.execute("SELECT id,order_line_id,total FROM invoices WHERE batch_id=?", (bid,)).fetchall():
+            lids = invoice_order_ids(conn, inv["id"])
+            if lids:
+                for lid in lids:
+                    if lid in seen:
+                        continue          # 同一订单的多张发票，实付只算一次
+                    seen.add(lid)
+                    l = conn.execute("SELECT * FROM order_lines WHERE id=?", (lid,)).fetchone()
+                    if l:
+                        pay += line_pay(l)
+                        freight += l["freight"] or 0
+                        adj += l["adj"] or 0
+                continue
             pay += inv["total"] or 0
         conn.execute("UPDATE batches SET inv_total=?, pay=?, freight=?, adj=? WHERE id=?",
                      (round(inv_total, 2), round(pay, 2), round(freight, 2), round(adj, 2), bid))
@@ -1263,16 +1333,18 @@ class Handler(BaseHTTPRequestHandler):
         adj = 0.0
         seen_lines = set()
         for r in rows:
-            if r["order_line_id"]:
-                if r["order_line_id"] in seen_lines:
-                    continue          # 一单多票：实付只算一次
-                seen_lines.add(r["order_line_id"])
-                l = conn.execute("SELECT * FROM order_lines WHERE id=?", (r["order_line_id"],)).fetchone()
-                if l:
-                    pay += line_pay(l)
-                    freight += l["freight"] or 0
-                    adj += l["adj"] or 0
-                    continue
+            lids = invoice_order_ids(conn, r["id"])
+            if lids:
+                for lid in lids:
+                    if lid in seen_lines:
+                        continue          # 一单多票 / 一票多单：实付只算一次
+                    seen_lines.add(lid)
+                    l = conn.execute("SELECT * FROM order_lines WHERE id=?", (lid,)).fetchone()
+                    if l:
+                        pay += line_pay(l)
+                        freight += l["freight"] or 0
+                        adj += l["adj"] or 0
+                continue
             pay += r["total"] or 0
         inv_total = round(sum((r["total"] or 0) for r in rows), 2)
 
@@ -1562,14 +1634,14 @@ def _update_boot_check(srv):
                     return
             except Exception:
                 pass
-        res = update_mod.check(repo)
+        res = update_mod.check(repo, proxy=proxy)
         conn = db.connect()
         _set_setting(conn, "update_last_check", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         conn.commit()
         conn.close()
         if res.get("ok") and res.get("has_update") and not update_mod.read_pending(db.WORK):
             try:
-                update_mod.download(res, db.WORK)
+                update_mod.download(res, db.WORK, proxy=proxy)
                 print("发现新版本 %s，已下载，重启后自动安装" % res.get("latest"))
             except Exception as e:
                 print("下载更新失败：%s" % e)
@@ -1662,6 +1734,10 @@ if __name__ == "__main__":
         except Exception:
             pass
         _fatal_box("程序异常退出，详情见：\n" + os.path.join(db.DIRS["logs"], "启动失败.log"))
+
+
+
+
 
 
 
