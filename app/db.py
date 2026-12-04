@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """SQLite 数据层：建库、建表、常用查询。"""
 import os
 import sqlite3
@@ -256,6 +256,11 @@ def init_db():
         if row is None or (row["value"] or "").strip() in ("", "苑"):
             conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('asset_prefix','姓')")
         conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('defaults_v2','1')")
+    if not conn.execute("SELECT 1 FROM settings WHERE key='defaults_v3'").fetchone():
+        row = conn.execute("SELECT value FROM settings WHERE key='update_repo'").fetchone()
+        if row is None or not (row["value"] or "").strip():
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('update_repo',?)", (DEFAULT_SETTINGS["update_repo"],))
+        conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('defaults_v3','1')")
     conn.commit()
     try:
         row = conn.execute("SELECT value FROM settings WHERE key='trash_days'").fetchone()
@@ -414,6 +419,7 @@ def batch_dict(conn, row):
     b["count"] = conn.execute("SELECT COUNT(*) c FROM invoices WHERE batch_id=?", (b["id"],)).fetchone()["c"]
     b["diff"] = round((b["inv_total"] or 0) - (b["pay"] or 0), 2)
     return b
+
 
 
 
