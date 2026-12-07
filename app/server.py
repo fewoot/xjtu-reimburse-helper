@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """西交报销助手 · 本地服务（只用标准库 http.server）"""
 import json
 import os
@@ -469,6 +469,62 @@ def _add_pdf_page(new, src, pno):
         x, y = (A4_W - w) / 2, (A4_H - h) / 2
         out = new.new_page(width=A4_W, height=A4_H)
         out.show_pdf_page(fitz.Rect(x, y, x + w, y + h), src, pno, rotate=0)
+    else:
+        new.insert_pdf(src, from_page=pno, to_page=pno)
+
+
+def _text_bbox(page):
+    """页面上所有文字的外接框 (宽, 高)，判断发票是“宽版”还是“长条版”。"""
+    try:
+        d = page.get_text("dict")
+    except Exception:
+        return None
+    x0 = y0 = 1e9
+    x1 = y1 = -1e9
+    for b in d.get("blocks", []):
+        r = b.get("bbox")
+        if not r:
+            continue
+        if (r[2] - r[0]) < 2 or (r[3] - r[1]) < 2:
+            continue
+        x0 = min(x0, r[0]); y0 = min(y0, r[1])
+        x1 = max(x1, r[2]); y1 = max(y1, r[3])
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x1 - x0, y1 - y0)
+
+
+def _add_invoice_page(new, src, pno):
+    """发票页统一处理：
+
+    - 宽版发票（常见数电票）→ 转成竖版、发票头朝右（财务要求的装订方向）
+    - 长条/纵向发票 → 保持原样，不旋转
+    """
+    import fitz
+    page = src[pno]
+    try:
+        page.set_rotation(0)
+    except Exception:
+        pass
+    dims = _text_bbox(page)
+    r = page.rect
+    if dims:
+        wide = dims[0] > dims[1] * 1.03
+    else:
+        wide = r.width > r.height + 1
+
+    if wide:
+        sc = min(A4_W / r.height, A4_H / r.width)
+        w, h = r.height * sc, r.width * sc
+        out = new.new_page(width=A4_W, height=A4_H)
+        rect = fitz.Rect((A4_W - w) / 2, (A4_H - h) / 2, (A4_W + w) / 2, (A4_H + h) / 2)
+        out.show_pdf_page(rect, src, pno, rotate=270)     # 顺时针 90°：头朝右
+    elif r.width > r.height + 1:
+        sc = min(A4_W / r.width, A4_H / r.height)
+        w, h = r.width * sc, r.height * sc
+        out = new.new_page(width=A4_W, height=A4_H)
+        out.show_pdf_page(fitz.Rect((A4_W - w) / 2, (A4_H - h) / 2,
+                                    (A4_W + w) / 2, (A4_H + h) / 2), src, pno, rotate=0)
     else:
         new.insert_pdf(src, from_page=pno, to_page=pno)
 
@@ -1505,19 +1561,19 @@ class Handler(BaseHTTPRequestHandler):
         files = []
         seen = set()
 
-        def add(p):
+        def add(p, kind="attach", key=""):
             if p and os.path.isfile(p) and p not in seen:
                 seen.add(p)
-                files.append(p)
+                files.append({"path": p, "kind": kind, "key": key})
 
         for a in conn.execute("SELECT path FROM attachments WHERE batch_id=? AND kind='asset' ORDER BY id DESC LIMIT 1", (bid,)):
-            add(a["path"])
-        for c in conn.execute("SELECT uploaded FROM batch_checks WHERE batch_id=? AND key!='asset_pic' ORDER BY id", (bid,)):
-            add(c["uploaded"])
+            add(a["path"], "asset")
+        for c in conn.execute("SELECT uploaded,key FROM batch_checks WHERE batch_id=? AND key!='asset_pic' ORDER BY id", (bid,)):
+            add(c["uploaded"], "check", c["key"])
         for a in conn.execute("SELECT path FROM attachments WHERE batch_id=? AND kind='attach' ORDER BY id", (bid,)):
-            add(a["path"])
+            add(a["path"], "attach")
         for i in conn.execute("SELECT file_path FROM invoices WHERE batch_id=? ORDER BY id", (bid,)):
-            add(i["file_path"])
+            add(i["file_path"], "invoice")
 
         if not files:
             return None, 0
@@ -1525,12 +1581,19 @@ class Handler(BaseHTTPRequestHandler):
         os.makedirs(out_dir, exist_ok=True)
         out = os.path.join(out_dir, "打印件_%s.pdf" % datetime.now().strftime("%Y%m%d_%H%M%S"))
         new = fitz.open()
-        for f in files:
+        for item in files:
+            f = item["path"]
             if f.lower().endswith(".pdf"):
                 try:
                     src = fitz.open(f)
-                    for pno in range(src.page_count):
-                        _add_pdf_page(new, src, pno)
+                    if item["kind"] == "invoice":
+                        for pno in range(src.page_count):
+                            _add_invoice_page(new, src, pno)
+                    else:
+                        # 低耐值入库单第二页是存档联，打印时不要
+                        limit = 1 if (item["kind"] == "check" and item["key"] == "approval_low") else src.page_count
+                        for pno in range(min(limit, src.page_count)):
+                            _add_pdf_page(new, src, pno)
                     src.close()
                 except Exception:
                     continue
