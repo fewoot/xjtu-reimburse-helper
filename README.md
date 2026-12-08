@@ -31,9 +31,11 @@
 pip install -r requirements.txt
 ```
 
-### 2. 启动
+### 2. 启动（二选一）
 
-Windows 下双击 **`启动.vbs`**（无黑窗，自动开浏览器）；需要看日志就用 `start.bat`。
+**Windows 免安装版（推荐给没装 Python 的电脑）**：到 [Releases](https://github.com/fewoot/xjtu-reimburse-helper/releases) 下载 `YKL西交报销助手_*_win64.zip`，解压后双击 `YKL西交报销助手.exe`。数据会生成在 exe 旁边的 `工作区/`，拷走整个文件夹即可迁移。
+
+**从源码运行（需要 Python）**：双击 **`启动.vbs`**（无黑窗，自动开浏览器）；需要看日志就用 `start.bat`。
 
 其他平台：
 
@@ -127,4 +129,10 @@ python smoke_test.py     # 起一个临时实例自检（不碰真实数据）
 
 [MIT](LICENSE)
 
+### 自己打 exe
 
+```bash
+tools\build_exe.bat
+```
+
+脚本会装 PyInstaller 并输出到 `dist\XJTU-Reimburse\`，把这个文件夹改名压缩就是免安装版。
