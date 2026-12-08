@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """西交报销助手 · 本地服务（只用标准库 http.server）"""
 import json
 import os
@@ -29,7 +29,7 @@ def _setting(conn, key, default=""):
 def _set_setting(conn, key, value):
     conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (key, str(value)))
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(APP_DIR, "static")
 PORT = int(os.environ.get("REIMB_PORT", "8765"))
 
@@ -1797,6 +1797,7 @@ if __name__ == "__main__":
         except Exception:
             pass
         _fatal_box("程序异常退出，详情见：\n" + os.path.join(db.DIRS["logs"], "启动失败.log"))
+
 
 
 

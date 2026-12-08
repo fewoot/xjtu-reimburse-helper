@@ -9,7 +9,7 @@ import sys
 import time
 import urllib.request
 
-APP_VERSION = "0.3.6"
+APP_VERSION = "0.3.7"
 GITHUB_API = "https://api.github.com/repos/%s/releases/latest"
 UA = {"User-Agent": "xjtu-reimburse-helper", "Accept": "application/vnd.github+json"}
 
@@ -134,6 +134,8 @@ def download(info, work, timeout=120, proxy=""):
 
 def spawn_updater(app_root, port):
     """把 _updater.py 复制到临时目录后脱离启动，等本进程退出再替换文件。"""
+    if getattr(sys, "frozen", False):
+        raise RuntimeError("exe 版请到发布页下载最新压缩包，解压覆盖即可")
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_updater.py")
     tmp_dir = os.path.join(pending_dir(os.path.join(app_root, "工作区")), "run")
     os.makedirs(tmp_dir, exist_ok=True)
@@ -152,6 +154,8 @@ def spawn_updater(app_root, port):
     subprocess.Popen([exe, dst, str(os.getpid()), app_root, str(port)],
                      cwd=app_root, close_fds=True, creationflags=flags,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 
 
 

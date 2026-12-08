@@ -1,14 +1,17 @@
 ﻿# -*- coding: utf-8 -*-
 """SQLite 数据层：建库、建表、常用查询。"""
 import os
+import sys
 import sqlite3
 import json
 import shutil
 import time
 from datetime import datetime
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.environ.get("REIMB_ROOT") or os.path.dirname(APP_DIR)
+FROZEN = bool(getattr(sys, "frozen", False))
+APP_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))) if FROZEN else os.path.dirname(os.path.abspath(__file__))
+# exe 版：数据放在 exe 旁边；源码版：数据放在 app 的上一级
+ROOT = os.environ.get("REIMB_ROOT") or (os.path.dirname(sys.executable) if FROZEN else os.path.dirname(APP_DIR))
 
 # 所有生成的东西都收进「工作区」，按流程顺序编号
 WORK = os.path.join(ROOT, "工作区")
@@ -419,6 +422,7 @@ def batch_dict(conn, row):
     b["count"] = conn.execute("SELECT COUNT(*) c FROM invoices WHERE batch_id=?", (b["id"],)).fetchone()["c"]
     b["diff"] = round((b["inv_total"] or 0) - (b["pay"] or 0), 2)
     return b
+
 
 
 

@@ -269,7 +269,7 @@
         <img src="icon.png" alt="" onerror="document.getElementById('logo').classList.add('nofile');this.remove();">
         <span class="fb">交大</span>
       </div>
-      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.3.6 · 报销辅助软件</span></div>
+      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.3.7 · 报销辅助软件</span></div>
     </div>
 
     <div class="flow">
@@ -1949,12 +1949,12 @@ function invoiceDetailHtml(i, openCall, extraBtns){
     <button class="btn sm" onclick="${openCall}">打开发票原件</button>${extraBtns||''}</div>`;
 }
 function orderDetailHtml(i, diffVal){
-  if(!(i.order_no || i.order_shop)){
+  if(!(i.order_no || i.order_shop || i.order_item || i.order_line_id)){
     return `<div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)" class="muted">这张票没有对应订单（无需订单）</div>`;
   }
   const pay = i.order_pay != null ? i.order_pay : null;
   const rows = [
-    ['订单号', `<span class="mono">${esc(i.order_no||'')}</span>`],
+    ['订单号', `<span class="mono">${esc(i.order_no || (i.order_line_id ? '手动录入订单' : ''))}</span>`],
     ...(i.order_multi ? [['合并', `<span class="chip c-blue">共 ${i.order_multi} 单</span>`]] : []),
     ['平台 / 店铺', `${esc(i.order_platform||'')} · ${esc(i.order_shop||'')}`],
     ['商品', esc(i.order_item||'')],
@@ -2366,6 +2366,7 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
+
 
 
 
