@@ -269,7 +269,7 @@
         <img src="icon.png" alt="" onerror="document.getElementById('logo').classList.add('nofile');this.remove();">
         <span class="fb">交大</span>
       </div>
-      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.3.8 · 报销辅助软件</span></div>
+      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.3.9 · 报销辅助软件</span></div>
     </div>
 
     <div class="flow">
@@ -558,6 +558,11 @@ function vOrders(){
       <button class="btn sm" onclick="showInvoiceInfo()">开票信息</button>
       <button class="btn sm" onclick="manualOrder()">手动录入</button>
       <button class="btn sm primary" onclick="pickOrderFile()">导入订单</button>
+      <span class="muted" style="font-size:11.5px;margin-left:6px;white-space:nowrap">只看</span>
+      <input type="date" id="orderCutoff" title="早于或等于这个日期的订单会被过滤/清理；留空不过滤"
+        style="width:132px;padding:4px 7px;font-size:12px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text)"
+        value="${esc(S.settings.order_cutoff||'')}" onchange="setOrderCutoff(this.value)">
+      <span class="muted" style="font-size:11.5px;white-space:nowrap">之后的订单</span>
     </div>
     <div class="tablewrap"><table class="orders-tb"><thead><tr>
       <th style="width:34px"><input class="ck" type="checkbox" ${allSel?'checked':''} onchange="toggleAllOrders(this.checked)"></th>
@@ -2078,13 +2083,20 @@ function pickOrderFile(){
 async function uploadInvoices(files){
   const list=[...files].filter(f=>/\.pdf$/i.test(f.name));
   if(!list.length){ toast('发票只能传 PDF'); return; }
-  busy('正在上传 ' + list.length + ' 个发票…');
+  busy('正在上传并识别 ' + list.length + ' 个发票…');
   try{
     for(const f of list){
       await fetch('/api/invoices/upload',{method:'POST',headers:{'X-Filename':encodeURIComponent(f.name)},body:f});
     }
-    toast('已上传 '+list.length+' 个文件，点「扫描」解析');
+    // 传完自动扫一遍，不用再点「扫描」
+    const r = await api('/api/invoices/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
     await go('inbox');
+    if(!r.ok){ toast(r.error||'扫描失败'); return; }
+    const added=(r.added||[]).length, dup=(r.dup||[]).length, failed=(r.failed||[]).length;
+    let msg = '已上传 ' + list.length + ' 个：识别 ' + added + ' 张';
+    if(dup) msg += '，重复 ' + dup + ' 张（已进回收站）';
+    if(failed) msg += '，失败 ' + failed + ' 张';
+    toast(msg);
   } finally { idle(); }
 }
 function pickPdf(){
@@ -2262,11 +2274,6 @@ function openSettings(){
     </div></div>
     <div class="field"><label>淘宝订单页</label><input id="sTaobao" value="${esc(S.settings.taobao||'')}"></div>
     <div class="field"><label>京东订单页</label><input id="sJd" value="${esc(S.settings.jd||'')}"></div>
-    <div class="field"><label>只看这个日期之后的订单</label>
-      <input type="date" id="sOrderCutoff" value="${esc(S.settings.order_cutoff||'')}">
-      <div class="muted" style="font-size:11px;margin-top:4px">
-        早于或等于这个日期的订单：导入时直接跳过；保存后也会把「待开票」里更旧的清掉（已配票/已进批次的不动）。留空 = 不过滤。
-      </div></div>
     <div class="field"><label>资产系统</label><input id="sAsset" value="${esc(S.settings.asset||'')}"></div>
     <div class="field"><label>固定审批系统</label><input id="sFixed" value="${esc(S.settings.fixed||'')}"></div>
     <div class="field"><label>低耐值系统</label><input id="sLow" value="${esc(S.settings.low||'')}"></div>
@@ -2315,6 +2322,18 @@ function openSettings(){
 }
 async function setTheme(t){ S.settings.theme=t; await saveSettings(true); }
 async function setAccent(a){ S.settings.accent=a; await saveSettings(true); }
+async function setOrderCutoff(v){
+  busy('正在按日期过滤…');
+  try{
+    const r = await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({settings:{order_cutoff:v}})});
+    S.settings.order_cutoff = v;
+    await go('orders');
+    toast(v ? ((r && r.cleaned) ? ('已保存，清掉 ' + r.cleaned + ' 条旧订单') : ('只看 ' + v + ' 之后的订单'))
+            : '已取消日期过滤');
+  } finally { idle(); }
+}
+
 async function saveSettings(silent){
   S.settings.taobao=document.getElementById('sTaobao')?document.getElementById('sTaobao').value:S.settings.taobao;
   S.settings.jd=document.getElementById('sJd')?document.getElementById('sJd').value:S.settings.jd;
@@ -2323,14 +2342,13 @@ async function saveSettings(silent){
   S.settings.low=document.getElementById('sLow')?document.getElementById('sLow').value:S.settings.low;
   S.settings.funds=document.getElementById('sFunds')?document.getElementById('sFunds').value:S.settings.funds;
   S.settings.asset_prefix=document.getElementById('sAssetPrefix')?document.getElementById('sAssetPrefix').value:S.settings.asset_prefix;
-  S.settings.order_cutoff=document.getElementById('sOrderCutoff')?document.getElementById('sOrderCutoff').value:S.settings.order_cutoff;
   S.settings.update_repo=document.getElementById('sUpdateRepo')?document.getElementById('sUpdateRepo').value.trim():S.settings.update_repo;
   S.settings.update_proxy=document.getElementById('sUpdateProxy')?document.getElementById('sUpdateProxy').value.trim():S.settings.update_proxy;
   S.settings.update_mode=document.getElementById('sUpdateMode')?document.getElementById('sUpdateMode').value:(S.settings.update_mode||'auto');
   const resp = await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({settings:{theme:S.settings.theme,accent:S.settings.accent,
       taobao:S.settings.taobao,jd:S.settings.jd,asset:S.settings.asset,fixed:S.settings.fixed,low:S.settings.low,
-      funds:S.settings.funds,asset_prefix:S.settings.asset_prefix,order_cutoff:S.settings.order_cutoff,
+      funds:S.settings.funds,asset_prefix:S.settings.asset_prefix,
       update_repo:S.settings.update_repo,update_mode:S.settings.update_mode,
       update_proxy:S.settings.update_proxy}})});
   applyTheme();
@@ -2376,6 +2394,8 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
+
+
 
 
 
