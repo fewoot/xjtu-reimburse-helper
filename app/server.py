@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """西交报销助手 · 本地服务（只用标准库 http.server）"""
 import json
 import os
@@ -289,6 +289,20 @@ def _unlink_invoice_orders(conn, inv_id, ids=None):
     conn.execute("DELETE FROM invoice_orders WHERE invoice_id=?", (inv_id,))
     _recompute_line_states(conn, ids)
     return ids
+
+
+def cleanup_old_orders(conn, cutoff):
+    """把待开票里日期 <= cutoff 的旧订单删掉（已配票/已进批次的不动）。"""
+    cutoff = (cutoff or "").strip()
+    if not cutoff:
+        return 0
+    rows = conn.execute(
+        "SELECT id FROM order_lines WHERE state='open' AND invoice_id IS NULL AND batch_id IS NULL"
+        " AND order_time<>'' AND substr(order_time,1,10) <= ?", (cutoff,)).fetchall()
+    for r in rows:
+        conn.execute("DELETE FROM order_lines WHERE id=?", (r["id"],))
+    conn.commit()
+    return len(rows)
 
 
 def _move_to_unreimb(conn, inv):
@@ -1123,7 +1137,12 @@ class Handler(BaseHTTPRequestHandler):
                 data = self._payload()
                 for k, v in (data.get("settings") or {}).items():
                     db.set_setting(k, v, conn)
-                return self._json({"ok": True})
+                conn.commit()
+                cleaned = 0
+                cutoff = _setting(conn, "order_cutoff", "")
+                if cutoff:
+                    cleaned = cleanup_old_orders(conn, cutoff)
+                return self._json({"ok": True, "cleaned": cleaned})
 
             if path == "/api/heartbeat":
                 with _LOCK:
@@ -1746,6 +1765,16 @@ def main():
     except Exception:
         pass
 
+    # 设置过「只看这个日期之后」的，启动时把更旧的待开票订单清掉
+    try:
+        conn = db.connect()
+        cutoff = _setting(conn, "order_cutoff", "")
+        if cutoff:
+            cleanup_old_orders(conn, cutoff)
+        conn.close()
+    except Exception:
+        pass
+
     # 上次已经下载好更新包：自动装上去（装完新进程会由更新器拉起来）
     try:
         conn = db.connect()
@@ -1797,6 +1826,7 @@ if __name__ == "__main__":
         except Exception:
             pass
         _fatal_box("程序异常退出，详情见：\n" + os.path.join(db.DIRS["logs"], "启动失败.log"))
+
 
 
 

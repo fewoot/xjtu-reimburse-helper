@@ -162,8 +162,17 @@ def import_orders(conn, path):
     stat = {"platform": platform, "orders": len(orders), "rows": 0, "added": 0,
             "dup": 0, "skipped": 0, "batch": batch}
     existing = set(r["order_no"] for r in conn.execute("SELECT DISTINCT order_no FROM order_lines"))
+    cutoff = ""
+    row = conn.execute("SELECT value FROM settings WHERE key='order_cutoff'").fetchone()
+    if row:
+        cutoff = (row["value"] or "").strip()
 
     for o in orders:
+        ordered_on = (o["time"] or "")[:10]
+        if cutoff and ordered_on and ordered_on <= cutoff:
+            stat["skipped"] += 1
+            continue
+
         status = o["status"]
         if any(k in status for k in ("关闭", "取消", "退款", "未付款")):
             stat["skipped"] += len(o["lines"])
@@ -287,5 +296,6 @@ def export_batch(conn, path, batch_id):
         ws.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
     wb.save(path)
     return len(rows)
+
 
 
