@@ -291,6 +291,17 @@ def _unlink_invoice_orders(conn, inv_id, ids=None):
     return ids
 
 
+def _log_update(msg):
+    """更新检查/下载的日志，方便排查连不上 GitHub 的原因。"""
+    try:
+        os.makedirs(db.DIRS["logs"], exist_ok=True)
+        p = os.path.join(db.DIRS["logs"], "更新.log")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
 def cleanup_old_orders(conn, cutoff):
     """把待开票里日期 <= cutoff 的旧订单删掉（已配票/已进批次的不动）。"""
     cutoff = (cutoff or "").strip()
@@ -769,6 +780,11 @@ class Handler(BaseHTTPRequestHandler):
                 repo = _setting(conn, "update_repo", "")
                 proxy = _setting(conn, "update_proxy", "")
                 res = update_mod.check(repo, proxy=proxy)
+                if res.get("ok"):
+                    _log_update("检查 repo=%s proxy=%r -> 最新 %s%s" % (
+                        repo, proxy, res.get("latest"), "（跳过证书校验）" if res.get("insecure") else ""))
+                else:
+                    _log_update("检查失败 repo=%s proxy=%r -> %s" % (repo, proxy, res.get("error")))
                 _set_setting(conn, "update_last_check", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
                 conn.commit()
                 if res.get("ok") and res.get("has_update"):
@@ -1751,6 +1767,8 @@ def _update_boot_check(srv):
             except Exception:
                 pass
         res = update_mod.check(repo, proxy=proxy)
+        if not res.get("ok"):
+            _log_update("启动检查失败 repo=%s proxy=%r -> %s" % (repo, proxy, res.get("error")))
         conn = db.connect()
         _set_setting(conn, "update_last_check", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         conn.commit()

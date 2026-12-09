@@ -2,6 +2,7 @@
 """检查 GitHub Releases、下载新版、交给 _updater.py 替换重启。"""
 import json
 import os
+import ssl
 import re
 import shutil
 import subprocess
@@ -9,7 +10,7 @@ import sys
 import time
 import urllib.request
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 GITHUB_API = "https://api.github.com/repos/%s/releases/latest"
 UA = {"User-Agent": "xjtu-reimburse-helper", "Accept": "application/vnd.github+json"}
 
@@ -26,19 +27,51 @@ def is_newer(latest, current=APP_VERSION):
     return norm(latest) > norm(current)
 
 
-def _opener(proxy=""):
+def _ssl_context():
+    """信任 Windows 证书库：VPN/代理做了 HTTPS 拦截时，系统信任的根证书也能用。"""
+    ctx = ssl.create_default_context()
+    try:
+        for store in ("ROOT", "CA"):
+            for cert, enc, _trust in ssl.enum_certificates(store):
+                if enc == "x509_asn":
+                    try:
+                        ctx.load_verify_locations(cadata=cert)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return ctx
+
+
+def _clean_proxy(proxy):
+    p = str(proxy or "").strip()
+    if not p:
+        return ""
+    if "://" in p:
+        p = p.split("://", 1)[1]
+    p = p.strip().strip("/")
+    if p.isdigit():
+        p = "127.0.0.1:" + p
+    return "http://" + p
+
+
+def _opener(proxy="", insecure=False):
     handlers = []
     if proxy:
-        p = str(proxy).strip()
-        if p and "://" not in p:
-            p = "http://" + p
-        handlers.append(urllib.request.ProxyHandler({"http": p, "https": p}))
+        p = _clean_proxy(proxy)
+        if p:
+            handlers.append(urllib.request.ProxyHandler({"http": p, "https": p}))
+    ctx = _ssl_context()
+    if insecure:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    handlers.append(urllib.request.HTTPSHandler(context=ctx))
     return urllib.request.build_opener(*handlers)
 
 
-def _get_json(url, timeout=8, proxy=""):
+def _get_json(url, timeout=8, proxy="", insecure=False):
     req = urllib.request.Request(url, headers=UA)
-    with _opener(proxy).open(req, timeout=timeout) as r:
+    with _opener(proxy, insecure).open(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -46,11 +79,21 @@ def check(repo, timeout=8, proxy=""):
     repo = (repo or "").strip().strip("/")
     if "/" not in repo:
         return {"ok": False, "error": "还没填仓库地址（格式：用户名/仓库名）"}
+    insecure = False
     try:
         data = _get_json(GITHUB_API % repo, timeout, proxy)
     except Exception as e:
-        hint = "（已走代理 %s）" % proxy if proxy else "（可以填代理端口再试）"
-        return {"ok": False, "error": "连不上 GitHub：%s %s" % (e, hint)}
+        if isinstance(e, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(e):
+            # VPN 做 HTTPS 拦截、证书不被 Python 认可：退回不校验，只用于更新检查
+            try:
+                data = _get_json(GITHUB_API % repo, timeout, proxy, insecure=True)
+                insecure = True
+            except Exception as e2:
+                hint = "（已走代理 %s）" % proxy if proxy else "（可以填代理端口再试）"
+                return {"ok": False, "error": "连不上 GitHub：%s %s" % (e2, hint)}
+        else:
+            hint = "（已走代理 %s）" % proxy if proxy else "（可以填代理端口再试）"
+            return {"ok": False, "error": "连不上 GitHub：%s %s" % (e, hint)}
 
     tag = data.get("tag_name") or data.get("name") or ""
     assets = [a for a in (data.get("assets") or []) if str(a.get("name", "")).lower().endswith(".zip")]
@@ -78,6 +121,7 @@ def check(repo, timeout=8, proxy=""):
         "current": APP_VERSION,
         "has_update": is_newer(tag),
         "notes": (data.get("body") or "")[:2000],
+        "insecure": insecure,
         "html_url": data.get("html_url") or "https://github.com/%s/releases" % repo,
         "download_url": url,
         "asset_name": name,
@@ -120,7 +164,7 @@ def download(info, work, timeout=120, proxy=""):
     os.makedirs(pending_dir(work), exist_ok=True)
     req = urllib.request.Request(info["download_url"], headers={"User-Agent": UA["User-Agent"]})
     tmp = pkg + ".part"
-    with _opener(proxy).open(req, timeout=timeout) as r, open(tmp, "wb") as f:
+    with _opener(proxy, bool(info.get("insecure"))).open(req, timeout=timeout) as r, open(tmp, "wb") as f:
         shutil.copyfileobj(r, f)
     if os.path.getsize(tmp) < 1024:
         os.remove(tmp)
@@ -154,6 +198,8 @@ def spawn_updater(app_root, port):
     subprocess.Popen([exe, dst, str(os.getpid()), app_root, str(port)],
                      cwd=app_root, close_fds=True, creationflags=flags,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 
 
 

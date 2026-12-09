@@ -269,7 +269,7 @@
         <img src="icon.png" alt="" onerror="document.getElementById('logo').classList.add('nofile');this.remove();">
         <span class="fb">交大</span>
       </div>
-      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.0 · 报销辅助软件</span></div>
+      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.1 · 报销辅助软件</span></div>
     </div>
 
     <div class="flow">
@@ -1762,16 +1762,18 @@ async function checkUpdate(){
     toast(r.error || '检查失败');
     return;
   }
+  const note = r.insecure ? '（VPN 证书拦截，已跳过校验）' : '';
   if(r.has_update){
     let msg = '发现新版本 ' + r.latest;
     if(r.downloaded) msg += '，已下载';
     else if(r.download_error) msg += '，下载失败：' + r.download_error;
+    msg += note;
     if(el) el.textContent = msg;
-    toast(msg);
+    (r.insecure ? toastWarn : toast)(msg);
     refreshUpdateBanner();
   } else {
-    if(el) el.textContent = '已是最新版本（v' + (r.current || '') + '）';
-    toast('已是最新版本');
+    if(el) el.textContent = '已是最新版本（v' + (r.current || '') + '）' + (note ? ' ' + note : '');
+    toast('已是最新版本' + note);
   }
 }
 function applyUpdate(){
@@ -2445,6 +2447,7 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
+
 
 
 
