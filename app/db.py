@@ -145,6 +145,11 @@ DEFAULT_SETTINGS = {
     "order_cutoff": "",
     "buyer_name": "西安交通大学",
     "buyer_tax": "12100000435230200R",
+    "buyer_addr": "陕西省西安市咸宁西路28号",
+    "buyer_bank": "西安市工商行互助路支行",
+    "buyer_account": "3700023509088100314",
+    "buyer_phone": "",
+    "buyer_email": "",
     "low_value_threshold": "500",
     "asset_threshold": "1000",
     "contract_threshold": "50000",
@@ -423,6 +428,7 @@ def batch_dict(conn, row):
     b["count"] = conn.execute("SELECT COUNT(*) c FROM invoices WHERE batch_id=?", (b["id"],)).fetchone()["c"]
     b["diff"] = round((b["inv_total"] or 0) - (b["pay"] or 0), 2)
     return b
+
 
 
 

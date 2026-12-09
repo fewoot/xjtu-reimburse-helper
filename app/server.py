@@ -963,7 +963,7 @@ class Handler(BaseHTTPRequestHandler):
                 db.log_event(conn, "order_" + act, {"id": oid})
                 return self._json({"ok": True})
 
-            m = re.match(r"^/api/batches/(.+?)/(step|rollback|upload|status|note|check|uncheck|category|print|remove|pdf|destroy)$", path)
+            m = re.match(r"^/api/batches/(.+?)/(step|rollback|upload|status|note|check|uncheck|category|print|remove|unbatch|pdf|destroy)$", path)
             if m:
                 bid, action = urllib.parse.unquote(m.group(1)), m.group(2)
                 if action == "upload":
@@ -1016,6 +1016,40 @@ class Handler(BaseHTTPRequestHandler):
                     if not out:
                         return self._json({"ok": False, "error": "这一批还没有可打印的材料"})
                     return self._json({"ok": True, "path": out, "files": n})
+                if action == "unbatch":
+                    data = self._payload()
+                    inv_id = data.get("invoice_id")
+                    inv = conn.execute("SELECT * FROM invoices WHERE id=? AND batch_id=?", (inv_id, bid)).fetchone()
+                    if not inv:
+                        return self._json({"ok": False, "error": "这批里没有这张票"})
+                    left = conn.execute("SELECT COUNT(*) c FROM invoices WHERE batch_id=?", (bid,)).fetchone()["c"]
+                    if left <= 1:
+                        return self._json({"ok": False, "error": "最后一张不能退回；整批不要的话直接删除批次"})
+                    new_path = inv["file_path"]
+                    if new_path and os.path.isfile(new_path):
+                        try:
+                            new_path = move_file(new_path, db.DIRS["library_matched"])
+                        except Exception:
+                            new_path = inv["file_path"]
+                    conn.execute("UPDATE invoices SET state='matched', batch_id=NULL, file_path=? WHERE id=?",
+                                 (new_path, inv_id))
+                    # 删除这一批已经生成的打印件（内容变了，下次打印重新生成）
+                    bdir = self._batch_dir(conn, bid)
+                    if os.path.isdir(bdir):
+                        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        for f in os.listdir(bdir):
+                            if f.lower().startswith("打印") and f.lower().endswith(".pdf"):
+                                trash = os.path.join(db.DIRS["trash"], "批次旧打印件_%s" % ts)
+                                os.makedirs(trash, exist_ok=True)
+                                try:
+                                    shutil.move(os.path.join(bdir, f),
+                                                _uniq_path(os.path.join(trash, f)))
+                                except Exception:
+                                    pass
+                    self.recalc_batch(conn, bid)
+                    conn.commit()
+                    db.log_event(conn, "batch_unbatch", {"batch": bid, "no": inv["no"]})
+                    return self._json({"ok": True})
                 if action == "remove":
                     data = self._payload()
                     inv_id = data.get("invoice_id")
@@ -1826,6 +1860,7 @@ if __name__ == "__main__":
         except Exception:
             pass
         _fatal_box("程序异常退出，详情见：\n" + os.path.join(db.DIRS["logs"], "启动失败.log"))
+
 
 
 

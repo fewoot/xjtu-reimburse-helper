@@ -269,7 +269,7 @@
         <img src="icon.png" alt="" onerror="document.getElementById('logo').classList.add('nofile');this.remove();">
         <span class="fb">交大</span>
       </div>
-      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.3.10 · 报销辅助软件</span></div>
+      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.0 · 报销辅助软件</span></div>
     </div>
 
     <div class="flow">
@@ -770,7 +770,7 @@ function renderGroupDrawer(g, inBatch){
       <summary style="cursor:pointer;font-size:12.5px;margin-bottom:6px"><b class="mono">${esc(i.no)}</b>
         · <span class="mono">${money(i.total)}</span> · ${esc(i.date||'')}</summary>
       ${invoiceDetailHtml(i, inBatch?`openBatchFile(${i.id})`:`openFile(${i.id})`,
-        inBatch?`<button class="btn sm danger" onclick="removeFromBatch('${S.curBatch}',${i.id})">移出批次</button>`:'')}
+        inBatch?`<button class="btn sm" onclick="returnToMatched('${S.curBatch}',${i.id})">退回已匹配</button><button class="btn sm danger" onclick="removeFromBatch('${S.curBatch}',${i.id})">移出批次</button>`:'')}
     </details>`).join('');
   const foot = inBatch
     ? `<div style="margin-top:14px"><button class="btn sm danger" onclick="removeGroupFromBatch([${g.ids.join(',')}])">整组移出到「无法报销」</button></div>`
@@ -1396,7 +1396,7 @@ function openBatchInvoice(id){
   document.getElementById('drTitle').textContent=i.file||i.no;
   const canRemove = S.batch && S.batch.status!=='已到账';
   const extra = `<button class="btn sm" onclick="reparseInvoice(${i.id})">重新解析</button>` +
-    (canRemove?`<button class="btn sm danger" onclick="removeFromBatch('${S.batch.id}',${i.id})">移出批次（无法报销）</button>`:'');
+    (canRemove?`<button class="btn sm" onclick="returnToMatched('${S.batch.id}',${i.id})">退回已匹配</button><button class="btn sm danger" onclick="removeFromBatch('${S.batch.id}',${i.id})">移出批次（无法报销）</button>`:'');
   document.getElementById('drBody').innerHTML =
     invoiceDetailHtml(i, `openBatchFile(${i.id})`, extra) + orderDetailHtml(i);
   document.getElementById('drawer').classList.add('show');
@@ -1529,6 +1529,26 @@ async function dropGroup(ids, reason){
 function dropMatchedGroup(ids){
   askReason({title:'整组无法报销', hint:'这几张发票都不报了，原因会写成备注。'}, reason=>dropGroup(ids, reason));
 }
+function returnToMatched(bid, invId){
+  openModal(`<div class="mh">退回「已匹配」</div>
+    <div class="mb"><div style="font-size:12.5px;line-height:1.95">
+      这张发票会从当前批次移出，回到「已匹配」状态，订单关系保留，之后可以重新组批次。<br>
+      <span class="muted">批次金额、材料清单都会重新计算；已经生成的打印件也会作废。</span></div></div>
+    <div class="mf"><button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="doReturnToMatched('${bid}',${invId})">确认退回</button></div>`);
+}
+async function doReturnToMatched(bid, invId){
+  busy('正在退回…');
+  try{
+    const r=await api('/api/batches/'+encodeURIComponent(bid)+'/unbatch',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({invoice_id:invId})});
+    closeModal(); closeDrawer();
+    if(!r.ok){ toast(r.error||'退回失败'); return; }
+    await reopen(S.curBatch);
+    toast('已退回「已匹配」，可以重新组批次');
+  } finally { idle(); }
+}
+
 function removeFromBatch(bid, invId){
   askReason({title:'把这张移出批次', hint:'移出后这张进「无法报销」，批次金额会重新算。'},
     async (reason)=>{
@@ -1660,20 +1680,10 @@ async function saveManualOrder(){
   closeModal(); await go('orders'); toast('订单已录入');
 }
 
-const INVOICE_INFO = [
-  '您好，请开具发票',
-  '',
-  '付款单位：西安交通大学',
-  '纳税人识别号：12100000435230200R',
-  '注册地址：陕西省西安市咸宁西路28号',
-  '开户银行：西安市工商行互助路支行',
-  '账号:   3700023509088100314',
-  '电话：（请填联系电话）',
-  '邮箱：（请填邮箱）',
-  '',
-  '发票备注订单号'
-].join('\n');
-
+const INVOICE_FIELDS = [
+  ['buyer_name','付款单位'], ['buyer_tax','纳税人识别号'], ['buyer_phone','电话'], ['buyer_email','邮箱'],
+  ['buyer_bank','开户银行'], ['buyer_account','账号'], ['buyer_addr','注册地址']
+];
 function assetNote(b){
   const pre = (S.settings && S.settings.asset_prefix) || '姓';
   const m = String(b.id||'').match(/^(\d{4})-(\d{2})-(\d{2})-(\d+)$/);
@@ -1805,28 +1815,69 @@ function openSys(kind){
   window.open(u,'_blank');
 }
 
+function invoiceInfoText(orderNo){
+  const s = S.settings || {};
+  const g = (k, d) => { const v = s[k]; return (v != null && String(v).trim()) ? String(v).trim() : (d||''); };
+  return ['您好，请开具发票','',
+    '付款单位：' + g('buyer_name','西安交通大学'),
+    '纳税人识别号：' + g('buyer_tax'),
+    '注册地址：' + g('buyer_addr'),
+    '开户银行：' + g('buyer_bank'),
+    '账号：' + g('buyer_account'),
+    '电话：' + g('buyer_phone'),
+    '邮箱：' + g('buyer_email'),
+    '',
+    '发票备注订单号' + (orderNo ? '：' + orderNo : '')
+  ].join('\n');
+}
 function showInvoiceInfo(orderNo){
-  const text = orderNo
-    ? INVOICE_INFO.replace(/发票备注订单号\s*$/, '发票备注订单号：' + orderNo)
-    : INVOICE_INFO;
-  const hint = orderNo
-    ? '这一单的订单号已经填在最后一行，直接复制发给商家'
-    : '复制下面这段发给商家就行，最后一行记得写上订单号';
-  openModal(`<div class="mh">${orderNo ? '此订单开票 · ' + esc(orderNo) : '开票信息'}</div>
+  S._iiOrder = orderNo || '';
+  const s = S.settings || {};
+  const label = k => `<div class="muted" style="font-size:11px;margin-bottom:3px">${(INVOICE_FIELDS.find(f=>f[0]===k)||['',k])[1]}</div>`;
+  const input = k => `<input id="ii_${k}" value="${esc(s[k]||'')}"
+     style="width:100%;padding:6px 9px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text);font-size:12.5px">`;
+  openModal(`<div class="mh">开票信息${orderNo ? ' · ' + esc(orderNo) : ''}</div>
     <div class="mb">
-      <div class="muted" style="font-size:11.5px;margin-bottom:8px">${hint}</div>
-      <textarea id="invInfo" readonly spellcheck="false"
-        style="width:100%;height:250px;padding:12px 14px;font-size:12.5px;line-height:1.9;font-family:inherit;
-        background:var(--soft);border:1px solid var(--line);border-radius:8px;color:var(--text);resize:vertical"
-        >${esc(text)}</textarea>
+      <div class="muted" style="font-size:11.5px;margin-bottom:10px">可以直接修改，保存后「复制全部」用的就是新内容</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px 12px">
+        <div>${label('buyer_name')}${input('buyer_name')}</div>
+        <div>${label('buyer_tax')}${input('buyer_tax')}</div>
+        <div>${label('buyer_phone')}${input('buyer_phone')}</div>
+        <div>${label('buyer_email')}${input('buyer_email')}</div>
+        <div>${label('buyer_bank')}${input('buyer_bank')}</div>
+        <div>${label('buyer_account')}${input('buyer_account')}</div>
+      </div>
+      <div style="margin-top:10px">${label('buyer_addr')}${input('buyer_addr')}</div>
+      <div style="margin-top:12px"><div class="muted" style="font-size:11.5px;margin-bottom:5px">发给商家的文字（自动生成）</div>
+        <textarea id="invInfo" readonly spellcheck="false"
+          style="width:100%;height:190px;padding:10px 12px;font-size:12px;line-height:1.85;font-family:inherit;
+          background:var(--soft);border:1px solid var(--line);border-radius:8px;color:var(--text);resize:vertical">${esc(invoiceInfoText(orderNo))}</textarea></div>
     </div>
     <div class="mf"><button class="btn" onclick="closeModal()">关闭</button>
+      <button class="btn" onclick="saveInvoiceInfo()">保存信息</button>
       <button class="btn primary" onclick="copyInvoiceInfo()">复制全部</button></div>`);
-  setTimeout(()=>{ const t=document.getElementById('invInfo'); if(t){ t.focus(); t.select(); } }, 40);
+  setTimeout(()=>{ const t=document.getElementById('invInfo'); if(t) t.scrollTop=0; }, 40);
+}
+async function saveInvoiceInfo(){
+  const set = {};
+  INVOICE_FIELDS.forEach(f=>{
+    const el = document.getElementById('ii_' + f[0]);
+    if(el) set[f[0]] = el.value.trim();
+  });
+  busy('正在保存…');
+  try{
+    const r = await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({settings:set})});
+    if(!r.ok){ toast(r.error||'保存失败'); return; }
+    Object.assign(S.settings, set);
+    const t = document.getElementById('invInfo');
+    if(t) t.value = invoiceInfoText(S._iiOrder);
+    toast('开票信息已保存');
+  } finally { idle(); }
 }
 async function copyInvoiceInfo(){
   const t=document.getElementById('invInfo');
-  const text=t ? t.value : INVOICE_INFO;
+  const text=t ? t.value : invoiceInfoText(S._iiOrder);
   try{
     if(navigator.clipboard && navigator.clipboard.writeText){
       await navigator.clipboard.writeText(text);
@@ -2394,6 +2445,8 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
+
+
 
 
 
