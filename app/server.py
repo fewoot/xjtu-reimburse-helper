@@ -519,6 +519,47 @@ def _text_bbox(page):
     return (x1 - x0, y1 - y0)
 
 
+_VISUAL_ANNOTS = {"Text", "FreeText", "Line", "Square", "Circle", "Polygon", "PolyLine",
+                  "Highlight", "Underline", "Squiggly", "StrikeOut", "Stamp", "Caret",
+                  "Ink", "FileAttachment", "Redact"}
+
+
+def _overlay_annots(out_page, src, pno, dest, scale, rotate270):
+    """show_pdf_page 不会画注解（很多电子发票的红章是 Stamp 注解），这里把注解区域单独渲染上去。"""
+    import fitz
+    try:
+        page = src[pno]
+        W, H = page.rect.width, page.rect.height
+        annots = list(page.annots() or [])
+    except Exception:
+        return
+    for a in annots:
+        try:
+            if a.type[1] not in _VISUAL_ANNOTS:
+                continue
+            r = a.rect
+            if r.is_empty or r.width < 2 or r.height < 2:
+                continue
+            if rotate270:
+                pts = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)]
+                mapped = [(dest.x0 + (H - y) * scale, dest.y0 + x * scale) for x, y in pts]
+            else:
+                mapped = [(dest.x0 + x * scale, dest.y0 + y * scale)
+                          for x, y in ((r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1))]
+            xs = [p[0] for p in mapped]
+            ys = [p[1] for p in mapped]
+            tr = fitz.Rect(min(xs), min(ys), max(xs), max(ys))
+            if tr.is_empty:
+                continue
+            dpi = 300
+            # 用整页渲染再裁注解区域：a.get_pixmap() 的透明图直接 insert_image 会让 PyMuPDF 崩溃
+            pm = page.get_pixmap(matrix=fitz.Matrix(dpi / 72.0, dpi / 72.0), clip=r,
+                                 annots=True, alpha=False)
+            out_page.insert_image(tr, pixmap=pm, rotate=(270 if rotate270 else 0))
+        except Exception:
+            continue
+
+
 def _add_invoice_page(new, src, pno):
     """发票页统一处理：
 
@@ -544,12 +585,14 @@ def _add_invoice_page(new, src, pno):
         out = new.new_page(width=A4_W, height=A4_H)
         rect = fitz.Rect((A4_W - w) / 2, (A4_H - h) / 2, (A4_W + w) / 2, (A4_H + h) / 2)
         out.show_pdf_page(rect, src, pno, rotate=270)     # 顺时针 90°：头朝右
+        _overlay_annots(out, src, pno, rect, w / r.height, True)
     elif r.width > r.height + 1:
         sc = min(A4_W / r.width, A4_H / r.height)
         w, h = r.width * sc, r.height * sc
         out = new.new_page(width=A4_W, height=A4_H)
-        out.show_pdf_page(fitz.Rect((A4_W - w) / 2, (A4_H - h) / 2,
-                                    (A4_W + w) / 2, (A4_H + h) / 2), src, pno, rotate=0)
+        rect = fitz.Rect((A4_W - w) / 2, (A4_H - h) / 2, (A4_W + w) / 2, (A4_H + h) / 2)
+        out.show_pdf_page(rect, src, pno, rotate=0)
+        _overlay_annots(out, src, pno, rect, w / r.width, False)
     else:
         new.insert_pdf(src, from_page=pno, to_page=pno)
 
@@ -1878,6 +1921,8 @@ if __name__ == "__main__":
         except Exception:
             pass
         _fatal_box("程序异常退出，详情见：\n" + os.path.join(db.DIRS["logs"], "启动失败.log"))
+
+
 
 
 
