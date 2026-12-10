@@ -524,8 +524,37 @@ _VISUAL_ANNOTS = {"Text", "FreeText", "Line", "Square", "Circle", "Polygon", "Po
                   "Ink", "FileAttachment", "Redact"}
 
 
+def _visible_annots(page):
+    try:
+        return [a for a in (page.annots() or []) if a.type[1] in _VISUAL_ANNOTS]
+    except Exception:
+        return []
+
+
+def _raster_into(new, page, dest, rotate_deg=0):
+    """把整页（含注解）渲染成图片贴到 dest：章子、水印、透明层都不会丢。
+
+    rotate_deg 放在渲染矩阵里（不是转页面），照片和注解一起转，不会错位。
+    """
+    import fitz
+    dpi = 360
+    try:
+        m = fitz.Matrix(dpi / 72.0, dpi / 72.0)
+        if rotate_deg:
+            m = m.prerotate(rotate_deg)
+        pm = page.get_pixmap(matrix=m, annots=True, alpha=False)
+        data = pm.tobytes("png")
+        if len(data) > 1200000:
+            data = pm.tobytes("jpg", jpg_quality=88)
+        out = new.new_page(width=A4_W, height=A4_H)
+        out.insert_image(dest, stream=data)
+        return out
+    except Exception:
+        return None
+
+
 def _overlay_annots(out_page, src, pno, dest, scale, rotate270):
-    """show_pdf_page 不会画注解（很多电子发票的红章是 Stamp 注解），这里把注解区域单独渲染上去。"""
+    """兜底：show_pdf_page 不会画注解（很多电子发票的红章是 Stamp 注解），把注解区域单独渲染上去。"""
     import fitz
     try:
         page = src[pno]
@@ -565,6 +594,7 @@ def _add_invoice_page(new, src, pno):
 
     - 宽版发票（常见数电票）→ 转成竖版、发票头朝右（财务要求的装订方向）
     - 长条/纵向发票 → 保持原样，不旋转
+    - 页面带图章/水印注解 → 整页渲染成图片再放（保证章子不丢，最稳）
     """
     import fitz
     page = src[pno]
@@ -578,19 +608,28 @@ def _add_invoice_page(new, src, pno):
         wide = dims[0] > dims[1] * 1.03
     else:
         wide = r.width > r.height + 1
+    has_annots = bool(_visible_annots(page))
 
     if wide:
-        sc = min(A4_W / r.height, A4_H / r.width)
+        sc = min(A4_W * 0.95 / r.height, A4_H * 0.95 / r.width)
         w, h = r.height * sc, r.width * sc
-        out = new.new_page(width=A4_W, height=A4_H)
         rect = fitz.Rect((A4_W - w) / 2, (A4_H - h) / 2, (A4_W + w) / 2, (A4_H + h) / 2)
+        if has_annots:
+            out = _raster_into(new, page, rect, 90)     # 头朝右
+            if out is not None:
+                return
+        out = new.new_page(width=A4_W, height=A4_H)
         out.show_pdf_page(rect, src, pno, rotate=270)     # 顺时针 90°：头朝右
         _overlay_annots(out, src, pno, rect, w / r.height, True)
     elif r.width > r.height + 1:
-        sc = min(A4_W / r.width, A4_H / r.height)
+        sc = min(A4_W * 0.95 / r.width, A4_H * 0.95 / r.height)
         w, h = r.width * sc, r.height * sc
-        out = new.new_page(width=A4_W, height=A4_H)
         rect = fitz.Rect((A4_W - w) / 2, (A4_H - h) / 2, (A4_W + w) / 2, (A4_H + h) / 2)
+        if has_annots:
+            out = _raster_into(new, page, rect, 0)
+            if out is not None:
+                return
+        out = new.new_page(width=A4_W, height=A4_H)
         out.show_pdf_page(rect, src, pno, rotate=0)
         _overlay_annots(out, src, pno, rect, w / r.width, False)
     else:
@@ -1744,10 +1783,10 @@ def _port_alive(port):
         s.close()
 
 
-def _open_browser():
+def _open_browser(port=None):
     try:
         import webbrowser
-        webbrowser.open("http://127.0.0.1:%d" % PORT)
+        webbrowser.open("http://127.0.0.1:%d" % (port or PORT))
     except Exception:
         pass
 
@@ -1826,7 +1865,57 @@ def _update_boot_check(srv):
         pass
 
 
+def _is_our_app(port):
+    """确认这个端口上跑的是本程序，而不是别的服务。"""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/api/state" % port, timeout=1.5) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        return bool(d.get("ok")) and "version" in d
+    except Exception:
+        return False
+
+
+def _running_port():
+    """上次启动用的端口（自动换过端口时，避免重复起第二个实例）。"""
+    try:
+        p = os.path.join(db.DIRS["data"], "port.txt")
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as f:
+                port = int(f.read().strip())
+            if 1 <= port <= 65535 and _is_our_app(port):
+                return port
+    except Exception:
+        pass
+    if _is_our_app(PORT):
+        return PORT
+    return None
+
+
+def _pick_server(preferred):
+    """端口被占用/被系统排除时自动往后找一个能用的。"""
+    cands = [preferred] + [preferred + i for i in range(1, 16)]
+    for p in cands:
+        if not (1 <= p <= 65535):
+            continue
+        if _port_alive(p):
+            # 已经有人在监听：Windows 上 SO_REUSEADDR 会允许重复绑定，必躲开
+            continue
+        try:
+            return ThreadingHTTPServer(("127.0.0.1", p), Handler), p
+        except OSError:
+            continue
+    # 再让系统随便给一个空闲端口
+    for _ in range(5):
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            return srv, srv.server_address[1]
+        except OSError:
+            continue
+    return None, None
+
+
 def main():
+    global PORT
     try:
         import openpyxl  # noqa: F401
         import fitz  # noqa: F401
@@ -1834,11 +1923,6 @@ def main():
         print("缺少依赖：%s" % e)
         print("请先运行：  python -m pip install pymupdf openpyxl")
         _fatal_box("缺少依赖：%s\n\n请先在命令行运行：\npython -m pip install pymupdf openpyxl" % e)
-        return
-
-    # 已经开着一个了：直接把浏览器叫起来，不再起第二个
-    if _port_alive(PORT):
-        _open_browser()
         return
 
     try:
@@ -1853,6 +1937,12 @@ def main():
             pass
         print(msg)
         _fatal_box("启动失败，详情见：\n" + os.path.join(db.DIRS["logs"], "启动失败.log"))
+        return
+
+    # 已经开着一个了：直接把浏览器叫起来，不再起第二个
+    running = _running_port()
+    if running:
+        _open_browser(running)
         return
 
     try:
@@ -1885,11 +1975,18 @@ def main():
     except Exception:
         traceback.print_exc()
 
-    try:
-        srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    except OSError as e:
-        _fatal_box("端口 %d 被占用：%s\n\n可以设置环境变量 REIMB_PORT 换一个端口。" % (PORT, e))
+    srv, actual = _pick_server(PORT)
+    if srv is None:
+        _fatal_box("端口 %d 附近都被占用，启动失败。\n\n可以设置环境变量 REIMB_PORT 换一个端口再试。" % PORT)
         return
+    if actual != PORT:
+        print("端口 %d 被占用或被系统排除，已自动改用 %d" % (PORT, actual))
+    PORT = actual
+    try:
+        with open(os.path.join(db.DIRS["data"], "port.txt"), "w", encoding="utf-8") as f:
+            f.write(str(actual))
+    except Exception:
+        pass
 
     print("=" * 56)
     print(" YKL西交报销助手 v%s" % update_mod.APP_VERSION)
@@ -1921,6 +2018,9 @@ if __name__ == "__main__":
         except Exception:
             pass
         _fatal_box("程序异常退出，详情见：\n" + os.path.join(db.DIRS["logs"], "启动失败.log"))
+
+
+
 
 
 
