@@ -64,6 +64,16 @@ CREATE TABLE IF NOT EXISTS order_lines(
 CREATE INDEX IF NOT EXISTS idx_ol_order ON order_lines(order_no);
 CREATE INDEX IF NOT EXISTS idx_ol_state ON order_lines(state);
 
+CREATE TABLE IF NOT EXISTS order_trash(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  platform TEXT, order_no TEXT, order_time TEXT, order_status TEXT, shop TEXT,
+  item TEXT, spec TEXT, qty REAL, unit_price REAL, paid REAL, freight REAL DEFAULT 0,
+  adj REAL DEFAULT 0, link TEXT, receiver TEXT, note TEXT DEFAULT '',
+  invoice_amount REAL, tax_diff REAL DEFAULT 0, items_json TEXT DEFAULT '',
+  import_batch TEXT DEFAULT '', created_at TEXT, deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ot_order ON order_trash(order_no);
+
 CREATE TABLE IF NOT EXISTS invoices(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   no TEXT UNIQUE, date TEXT, buyer TEXT, buyer_tax TEXT, seller TEXT, seller_tax TEXT,

@@ -302,6 +302,24 @@ def _log_update(msg):
         pass
 
 
+ORDER_TRASH_COLS = ("platform", "order_no", "order_time", "order_status", "shop", "item",
+                    "spec", "qty", "unit_price", "paid", "freight", "adj", "link", "receiver",
+                    "note", "invoice_amount", "tax_diff", "items_json", "import_batch", "created_at")
+
+
+def trash_order(conn, oid):
+    """把订单挪进订单回收站（保留全部字段，可退回）。"""
+    row = conn.execute("SELECT * FROM order_lines WHERE id=?", (oid,)).fetchone()
+    if not row:
+        return None
+    vals = [row[c] for c in ORDER_TRASH_COLS]
+    conn.execute("INSERT INTO order_trash(%s, deleted_at) VALUES(%s, ?)" % (
+        ", ".join(ORDER_TRASH_COLS), ", ".join("?" * len(ORDER_TRASH_COLS))), vals + [
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S")])
+    conn.execute("DELETE FROM order_lines WHERE id=?", (oid,))
+    return row
+
+
 def cleanup_old_orders(conn, cutoff):
     """把待开票里日期 <= cutoff 的旧订单删掉（已配票/已进批次的不动）。"""
     cutoff = (cutoff or "").strip()
@@ -722,6 +740,9 @@ class Handler(BaseHTTPRequestHandler):
                     "last_check": _setting(conn, "update_last_check", ""),
                 })
 
+            if path == "/api/orders/trash":
+                rows = conn.execute("SELECT * FROM order_trash ORDER BY id DESC").fetchall()
+                return self._json({"ok": True, "items": [dict(r) for r in rows]})
             if path == "/api/orders":
                 q = self._query()
                 flt = (q.get("filter") or ["open"])[0]
@@ -843,6 +864,7 @@ class Handler(BaseHTTPRequestHandler):
             "SELECT COUNT(*) c FROM invoices WHERE state='matched'").fetchone()["c"]
         counts["batches"] = conn.execute("SELECT COUNT(*) c FROM batches WHERE status!='已到账'").fetchone()["c"]
         counts["unreimb"] = conn.execute("SELECT COUNT(*) c FROM invoices WHERE state='dropped'").fetchone()["c"]
+        counts["ordertrash"] = conn.execute("SELECT COUNT(*) c FROM order_trash").fetchone()["c"]
         money = conn.execute(
             "SELECT COALESCE(SUM(total),0) s FROM invoices WHERE batch_id IN "
             "(SELECT id FROM batches WHERE status='已到账')").fetchone()["s"]
@@ -1056,7 +1078,7 @@ class Handler(BaseHTTPRequestHandler):
                     conn.execute("UPDATE order_lines SET state='open' WHERE id=?", (oid,))
                 elif act == "delete":
                     conn.execute("UPDATE invoices SET order_line_id=NULL, state='new' WHERE order_line_id=?", (oid,))
-                    conn.execute("DELETE FROM order_lines WHERE id=?", (oid,))
+                    trash_order(conn, oid)
                 conn.commit()
                 db.log_event(conn, "order_" + act, {"id": oid})
                 return self._json({"ok": True})
@@ -1223,6 +1245,37 @@ class Handler(BaseHTTPRequestHandler):
                     conn.execute("UPDATE batches SET note=? WHERE id=?", (data.get("note", ""), bid))
                     conn.commit()
                     return self._json({"ok": True})
+
+            if path == "/api/orders/trash/clear":
+                n = conn.execute("SELECT COUNT(*) c FROM order_trash").fetchone()["c"]
+                conn.execute("DELETE FROM order_trash")
+                conn.commit()
+                db.log_event(conn, "order_trash_clear", {"count": n})
+                return self._json({"ok": True, "cleared": n})
+
+            m = re.match(r"^/api/orders/trash/(\d+)/(restore|delete)$", path)
+            if m:
+                tid, act = int(m.group(1)), m.group(2)
+                row = conn.execute("SELECT * FROM order_trash WHERE id=?", (tid,)).fetchone()
+                if not row:
+                    return self._json({"ok": False, "error": "回收站里没有这条订单"})
+                if act == "restore":
+                    if row["order_no"]:
+                        dup = conn.execute("SELECT 1 FROM order_lines WHERE order_no=? AND state IN ('open','partial')",
+                                           (row["order_no"],)).fetchone()
+                        if dup:
+                            return self._json({"ok": False, "error": "待开票里已经有这个订单号，不用退回"})
+                    vals = [row[c] for c in ORDER_TRASH_COLS]
+                    cur = conn.execute("INSERT INTO order_lines(%s, state) VALUES(%s, 'open')" % (
+                        ", ".join(ORDER_TRASH_COLS), ", ".join("?" * len(ORDER_TRASH_COLS))), vals)
+                    conn.execute("DELETE FROM order_trash WHERE id=?", (tid,))
+                    conn.commit()
+                    db.log_event(conn, "order_trash_restore", {"id": tid})
+                    return self._json({"ok": True, "id": cur.lastrowid})
+                conn.execute("DELETE FROM order_trash WHERE id=?", (tid,))
+                conn.commit()
+                db.log_event(conn, "order_trash_delete", {"id": tid})
+                return self._json({"ok": True})
 
             if path == "/api/orders/manual":
                 d = self._payload()

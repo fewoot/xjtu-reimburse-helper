@@ -160,8 +160,9 @@ def import_orders(conn, path):
     platform, orders = read_order_file(path)
     batch = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
     stat = {"platform": platform, "orders": len(orders), "rows": 0, "added": 0,
-            "dup": 0, "skipped": 0, "batch": batch}
+            "dup": 0, "skipped": 0, "trash_skipped": 0, "batch": batch}
     existing = set(r["order_no"] for r in conn.execute("SELECT DISTINCT order_no FROM order_lines"))
+    trashed = set(r["order_no"] for r in conn.execute("SELECT DISTINCT order_no FROM order_trash WHERE order_no<>''"))
     cutoff = ""
     row = conn.execute("SELECT value FROM settings WHERE key='order_cutoff'").fetchone()
     if row:
@@ -184,6 +185,9 @@ def import_orders(conn, path):
             continue
         if o["no"] in existing:
             stat["dup"] += 1
+            continue
+        if o["no"] and o["no"] in trashed:
+            stat["trash_skipped"] += 1
             continue
 
         paid = round(sum(l["paid"] for l in lines), 2)

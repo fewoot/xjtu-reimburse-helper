@@ -269,7 +269,7 @@
         <img src="icon.png" alt="" onerror="document.getElementById('logo').classList.add('nofile');this.remove();">
         <span class="fb">交大</span>
       </div>
-      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.3 · 报销辅助软件</span></div>
+      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.4 · 报销辅助软件</span></div>
     </div>
 
     <div class="flow">
@@ -305,6 +305,10 @@
         <a class="node" data-v="unreimb"><span class="lbl">无法报销</span><span class="num" id="n-unreimb">0</span>
           <svg class="fold" viewBox="0 0 16 16" onclick="openFolder('unreimb',event)"><path d="M1.5 4h4l1.3 1.6h7.7v8.4h-13z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
           <span class="qmark tip" data-tip="放弃、开不了票的，都进这里留档，可以移回去。">?</span></a>
+      </div>
+      <div class="row2" style="margin-top:6px">
+        <a class="node" data-v="ordertrash"><span class="lbl">订单回收站</span><span class="num" id="n-ordertrash">0</span>
+          <span class="qmark tip" data-tip="直接删掉的订单在这里，可以退回；以后导入订单时会自动跳过它们，删掉的个人消费不会再冒出来。">?</span></a>
       </div>
     </div>
 
@@ -437,6 +441,8 @@ function updateBadges(){
   document.getElementById('n-matched').textContent = S.counts.matched || 0;
   document.getElementById('n-batches').textContent = S.counts.batches || 0;
   document.getElementById('n-unreimb').textContent = S.counts.unreimb || 0;
+  const _not = document.getElementById('n-ordertrash');
+  if(_not) _not.textContent = S.counts.ordertrash || 0;
 }
 
 async function go(view){
@@ -453,6 +459,7 @@ async function go(view){
   if (view==='matched') S.invoices=(await api('/api/invoices?filter=matched')).items;
   if (view==='batches') S.batches=(await api('/api/batches')).items;
   if (view==='arrived') S.batches=(await api('/api/batches')).items;
+  if (view==='ordertrash') S.orderTrash=(await api('/api/orders/trash')).items;
   if (view==='unreimb'){ S.invoices=(await api('/api/invoices?filter=all')).items.filter(i=>i.state==='dropped'||i.state==='void');
                          S.orders=(await api('/api/orders?filter=nobill')).items; }
   if (view==='stats') S.stats=(await api('/api/stats')).items;
@@ -463,7 +470,8 @@ function render(){
   const C=document.getElementById('content'), T=document.getElementById('pageTitle'), Sub=document.getElementById('pageSub');
   document.querySelectorAll('.node').forEach(n=>n.classList.toggle('active', n.dataset.v===S.view));
   const titles={home:['首页工作台',''],orders:['订单',''],inbox:['待识别发票',''],matched:['已匹配发票',''],
-    batches:['报销批次',''],arrived:['已到账',''],unreimb:['无法报销',''],stats:['已到账统计','']};
+    batches:['报销批次',''],arrived:['已到账',''],unreimb:['无法报销',''],stats:['已到账统计',''],
+    ordertrash:['订单回收站','']};
   T.textContent = titles[S.view][0];
   if (S.view==='home') C.innerHTML = vHome();
   if (S.view==='orders'){ Sub.textContent=(S.orders.length)+' 单待开票'; C.innerHTML=vOrders(); }
@@ -472,6 +480,7 @@ function render(){
   if (S.view==='batches'){ Sub.textContent=(S.batches.filter(b=>b.status!=='已到账').length)+' 批'; C.innerHTML = S.batch? vBatch() : vKanban(); }
   if (S.view==='arrived'){ Sub.textContent='钱到卡里了'; C.innerHTML = S.batch? vBatch() : vArrived(); }
   if (S.view==='unreimb'){ Sub.textContent='放弃的票'; C.innerHTML=vUnreimb(); }
+  if (S.view==='ordertrash'){ Sub.textContent='删掉的订单，导入时会自动跳过'; C.innerHTML=vOrderTrash(); }
   if (S.view==='stats'){ Sub.textContent='总账与差额'; C.innerHTML=vStats(); }
   updateSelBar();
 }
@@ -1117,6 +1126,76 @@ function vUnreimb(){
       <td><button class="btn sm" onclick="restoreOrder(${o.id})">移回待开票</button></td></tr>`).join('')
       :'<tr><td colspan="6" class="empty">没有不报的订单</td></tr>'}</tbody></table></div>`;
 }
+function vOrderTrash(){
+  const list = S.orderTrash || [];
+  const sum = list.reduce((s,o)=>s+(o.paid||0)+(o.freight||0)+(o.adj||0),0);
+  return `<div class="card">
+    <div class="card-h"><h2>删掉的订单</h2>
+      <span class="muted" style="font-size:11.5px">导入订单时会自动跳过这里已有的订单号，删掉的个人消费不会再冒出来</span>
+      <div class="spacer"></div>
+      ${list.length?`<button class="btn sm danger" onclick="clearOrderTrash()">清空回收站</button>`:''}</div>
+    <div class="card-b" style="display:flex;gap:24px;font-size:12.5px;padding-top:2px">
+      <span>共 <b>${list.length}</b> 单</span>
+      <span>合计 <b class="mono">${money(sum)}</b></span>
+      <span class="muted">退回后回到「待开票」，可以直接重新报</span>
+    </div>
+    <table><thead><tr><th>删除时间</th><th>平台</th><th>店铺</th><th>商品</th>
+      <th class="num">实付</th><th>下单时间</th><th style="width:170px"></th></tr></thead>
+    <tbody>${list.length? list.map(o=>`<tr>
+      <td class="mono muted" style="font-size:11px">${esc(o.deleted_at||'')}</td>
+      <td><span class="chip ${o.platform==='淘宝'?'c-amber':o.platform==='京东'?'c-red':'c-gray'}">${esc(o.platform)}</span></td>
+      <td class="muted">${esc(o.shop)}</td>
+      <td><div class="prod" title="${esc(o.item||'')}">${esc(o.item)}<div class="sp">${esc(o.spec||'')}${o.qty?' · '+o.qty+' 件':''}</div></div></td>
+      <td class="num mono">${money((o.paid||0)+(o.freight||0)+(o.adj||0))}</td>
+      <td class="mono muted" style="font-size:11px">${esc((o.order_time||'').slice(0,10))}</td>
+      <td style="white-space:nowrap"><button class="btn sm" onclick="restoreTrashOrder(${o.id})">退回</button>
+        <button class="btn sm danger" onclick="purgeTrashOrder(${o.id})">彻底删除</button></td></tr>`).join('')
+      :'<tr><td colspan="7" class="empty">回收站是空的；在订单页点「删除」的订单会进到这里</td></tr>'}</tbody></table>
+  </div>`;
+}
+async function restoreTrashOrder(id){
+  busy('正在退回…');
+  try{
+    const r=await api('/api/orders/trash/'+id+'/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    if(!r.ok){ toast(r.error||'退回失败'); return; }
+    await go('ordertrash'); toast('已退回待开票');
+  } finally { idle(); }
+}
+function purgeTrashOrder(id){
+  openModal(`<div class="mh">彻底删除</div>
+    <div class="mb"><div style="font-size:12.5px;line-height:1.9">
+      这条订单会从回收站永久删掉。<br>
+      <span class="muted">如果只是想以后不再导入它，建议留着；删了下次导入又会进来。</span></div></div>
+    <div class="mf"><button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn danger" onclick="doPurgeTrashOrder(${id})">彻底删除</button></div>`);
+}
+async function doPurgeTrashOrder(id){
+  busy('正在删除…');
+  try{
+    const r=await api('/api/orders/trash/'+id+'/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    closeModal();
+    if(!r.ok){ toast(r.error||'删除失败'); return; }
+    await go('ordertrash'); toast('已永久删除');
+  } finally { idle(); }
+}
+function clearOrderTrash(){
+  openModal(`<div class="mh">清空订单回收站</div>
+    <div class="mb"><div style="font-size:12.5px;line-height:1.9">
+      回收站里的订单会全部永久删除。<br>
+      <span class="muted">清空后，下次导入这些订单会重新出现在待开票里。</span></div></div>
+    <div class="mf"><button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn danger" onclick="doClearOrderTrash()">全部清空</button></div>`);
+}
+async function doClearOrderTrash(){
+  busy('正在清空…');
+  try{
+    const r=await api('/api/orders/trash/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    closeModal();
+    if(!r.ok){ toast(r.error||'清空失败'); return; }
+    await go('ordertrash'); toast('已清空 '+(r.cleared||0)+' 条');
+  } finally { idle(); }
+}
+
 async function restoreOrder(id){
   busy('正在恢复…');
   try{
@@ -1142,11 +1221,13 @@ function orderAction(id, act){
     busy('正在处理…');
     try{
       await api('/api/orders/'+id+'/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
-      await go('orders'); toast('已删除订单');
+      await go('orders'); toast('已移入订单回收站，以后导入会自动跳过');
     } finally { idle(); }
   };
   openModal(`<div class="mh">删除订单</div><div class="mb">
-      <div style="font-size:12.5px;line-height:1.8">删除后这条订单就没了。如果它已经配了发票，发票会退回「待识别发票」。</div></div>
+      <div style="font-size:12.5px;line-height:1.8">删除后这条订单会进「订单回收站」，还能退回；
+      以后导入订单时会自动跳过它（适合删掉个人消费）。<br>
+      <span class="muted">如果它已经配了发票，发票会退回「待识别发票」。</span></div></div>
     <div class="mf"><button class="btn" onclick="closeModal()">取消</button>
       <button class="btn danger" onclick="doPending()">删除</button></div>`);
 }
@@ -2120,7 +2201,8 @@ async function importOrderFile(f){
     const r=await fetch('/api/orders/import',{method:'POST',headers:{'X-Filename':encodeURIComponent(f.name)},body:f});
     const d=await r.json();
     if(!d.ok){ toast(d.error||'导入失败'); return; }
-    toast(`导入完成：新增 ${d.stat.added} 条（批次 ${d.stat.batch||""}），重复 ${d.stat.dup}，跳过 ${d.stat.skipped}`);
+    toast(`导入完成：新增 ${d.stat.added} 条（批次 ${d.stat.batch||""}），重复 ${d.stat.dup}，跳过 ${d.stat.skipped}` +
+      (d.stat.trash_skipped ? `，回收站里已有 ${d.stat.trash_skipped} 条` : ''));
     await go('orders');
   } finally { idle(); }
 }
@@ -2447,6 +2529,7 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
+
 
 
 
