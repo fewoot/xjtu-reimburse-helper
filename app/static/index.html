@@ -58,17 +58,18 @@
   .node:hover .fold{opacity:.95;}
   .qmark{display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;border-radius:50%;
     border:1px solid currentColor;font-size:9px;line-height:1;flex:none;opacity:.6;cursor:help;font-weight:600;}
-  .row2{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
+  .row2{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:start;}
+  .stack{display:flex;flex-direction:column;gap:6px;}
   .row2 .node{padding:9px 8px;font-size:12.5px;}
   .row2 .node .ico{display:none;}
   .row2 .node .num{display:none;}
-  .arrow{height:18px;display:flex;flex-direction:column;align-items:center;justify-content:center;}
-  .arrow::before{content:"";width:1px;height:11px;background:#3d4759;}
-  .arrow::after{content:"";border:4px solid transparent;border-top-color:#3d4759;margin-top:-2px;}
+  .arrow{height:22px;display:flex;flex-direction:column;align-items:center;justify-content:center;}
+  .arrow::before{content:"";width:2px;height:12px;background:var(--primary);opacity:.55;border-radius:2px;}
+  .arrow::after{content:"";border:5px solid transparent;border-top-color:var(--primary);opacity:.8;margin-top:-2px;}
   .gap{height:8px;}
   .conn{width:100%;height:30px;display:block;}
-  .conn path{stroke:#3d4759;stroke-width:1;fill:none;}
-  .conn polygon{fill:#3d4759;}
+  .conn path{stroke:var(--primary);stroke-width:2;fill:none;opacity:.55;}
+  .conn polygon{fill:var(--primary);opacity:.75;}
   .side-bottom{margin-top:auto;padding:10px 12px 0;}
   .setbtn{width:100%;display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;
     background:transparent;border:1px solid var(--line3);color:#aeb6c4;font-size:12px;cursor:pointer;font-family:inherit;}
@@ -269,7 +270,7 @@
         <img src="icon.png" alt="" onerror="document.getElementById('logo').classList.add('nofile');this.remove();">
         <span class="fb">交大</span>
       </div>
-      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.4 · 报销辅助软件</span></div>
+      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.5 · 报销辅助软件</span></div>
     </div>
 
     <div class="flow">
@@ -302,13 +303,13 @@
         <a class="node" data-v="arrived"><span class="lbl">已到账</span>
           <svg class="fold" viewBox="0 0 16 16" onclick="openFolder('archive',event)"><path d="M1.5 4h4l1.3 1.6h7.7v8.4h-13z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
           <span class="qmark tip" data-tip="钱已到账。备份在到账时自动清理一次。">?</span></a>
-        <a class="node" data-v="unreimb"><span class="lbl">无法报销</span><span class="num" id="n-unreimb">0</span>
-          <svg class="fold" viewBox="0 0 16 16" onclick="openFolder('unreimb',event)"><path d="M1.5 4h4l1.3 1.6h7.7v8.4h-13z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
-          <span class="qmark tip" data-tip="放弃、开不了票的，都进这里留档，可以移回去。">?</span></a>
-      </div>
-      <div class="row2" style="margin-top:6px">
-        <a class="node" data-v="ordertrash"><span class="lbl">订单回收站</span><span class="num" id="n-ordertrash">0</span>
-          <span class="qmark tip" data-tip="直接删掉的订单在这里，可以退回；以后导入订单时会自动跳过它们，删掉的个人消费不会再冒出来。">?</span></a>
+        <div class="stack">
+          <a class="node" data-v="unreimb"><span class="lbl">无法报销</span><span class="num" id="n-unreimb">0</span>
+            <svg class="fold" viewBox="0 0 16 16" onclick="openFolder('unreimb',event)"><path d="M1.5 4h4l1.3 1.6h7.7v8.4h-13z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
+            <span class="qmark tip" data-tip="放弃、开不了票的，都进这里留档，可以移回去。">?</span></a>
+          <a class="node" data-v="ordertrash"><span class="lbl">订单回收站</span><span class="num" id="n-ordertrash">0</span>
+            <span class="qmark tip" data-tip="直接删掉的订单在这里，可以退回；以后导入订单时会自动跳过它们，删掉的个人消费不会再冒出来。">?</span></a>
+        </div>
       </div>
     </div>
 
@@ -2529,6 +2530,8 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
+
+
 
 
 

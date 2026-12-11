@@ -10,7 +10,7 @@ import sys
 import time
 import urllib.request
 
-APP_VERSION = "0.4.4"
+APP_VERSION = "0.4.5"
 GITHUB_API = "https://api.github.com/repos/%s/releases/latest"
 UA = {"User-Agent": "xjtu-reimburse-helper", "Accept": "application/vnd.github+json"}
 
@@ -198,6 +198,7 @@ def spawn_updater(app_root, port):
     subprocess.Popen([exe, dst, str(os.getpid()), app_root, str(port)],
                      cwd=app_root, close_fds=True, creationflags=flags,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
 
 
 
