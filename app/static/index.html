@@ -60,6 +60,8 @@
     border:1px solid currentColor;font-size:9px;line-height:1;flex:none;opacity:.6;cursor:help;font-weight:600;}
   .row2{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:start;}
   .stack{display:flex;flex-direction:column;gap:6px;}
+  .rec-box{background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-width:0;}
+  .rec-tag{font-size:11px;color:var(--muted);margin-bottom:4px;}
   .row2 .node{padding:9px 8px;font-size:12.5px;}
   .row2 .node .ico{display:none;}
   .row2 .node .num{display:none;}
@@ -270,7 +272,7 @@
         <img src="icon.png" alt="" onerror="document.getElementById('logo').classList.add('nofile');this.remove();">
         <span class="fb">交大</span>
       </div>
-      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.5 · 报销辅助软件</span></div>
+      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.6 · 报销辅助软件</span></div>
     </div>
 
     <div class="flow">
@@ -317,7 +319,7 @@
       <button class="setbtn" onclick="openSettings()"><span>⚙</span>设置</button>
     </div>
     <div class="side-foot"><span class="dot"></span>本地运行 · 数据不上传
-      <div class="credit">此软件由 YKL 设计制作<br>最后更新 2026年12月8日</div></div>
+      <div class="credit">此软件由 YKL 设计制作<br>最后更新 2026年12月16日</div></div>
   </aside>
 
   <main class="main">
@@ -2399,6 +2401,108 @@ async function exportBatchXlsx(id){
   } finally { idle(); }
 }
 
+
+async function openReconcile(){
+  busy('正在扫描订单和发票…');
+  try{
+    const r = await api('/api/reconcile/scan');
+    if(!r.ok){ toast(r.error||'扫描失败'); return; }
+    S.rec = {items:r.items||[], idx:0, decisions:r.decisions||[], counts:r.counts||{}};
+    renderReconcile();
+  } finally { idle(); }
+}
+function renderReconcile(){
+  const rec = S.rec; const c = rec.counts || {};
+  const total = rec.items.length;
+  let main;
+  if(rec.idx < total){
+    const it = rec.items[rec.idx], o = it.order, i = it.invoice;
+    const ot = (o.paid||0)+(o.freight||0)+(o.adj||0);
+    const where = i.state === 'batched'
+      ? `<span class="chip c-green">批次 ${esc(i.batch_id||'')} · ${esc(i.b_status||'')}</span>`
+      : '<span class="chip c-gray">已匹配，还没进批次</span>';
+    main = `
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+        <span class="chip c-blue">第 ${rec.idx+1} / ${total} 条</span>
+        <span class="muted" style="font-size:11.5px">两边金额完全一样，看看是不是同一笔</span>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div class="rec-box">
+          <div class="rec-tag">待开票订单</div>
+          <div><b>${esc(o.shop||'（无店铺）')}</b></div>
+          <div class="muted" style="font-size:11.5px;margin-top:2px">${esc(o.item||'')}</div>
+          <div class="mono" style="font-size:11px;margin-top:5px">订单号 ${esc(o.order_no||'手动录入')} · ${esc((o.order_time||'').slice(0,10))}</div>
+          <div class="mono" style="font-weight:600;margin-top:6px">${money(ot)}</div>
+        </div>
+        <div class="rec-box">
+          <div class="rec-tag">已用发票</div>
+          <div><b>${esc(i.seller||'')}</b></div>
+          <div class="muted" style="font-size:11.5px;margin-top:2px">${esc(i.item||'')}</div>
+          <div class="mono" style="font-size:11px;margin-top:5px">发票号 ${esc(i.no||'')} · ${esc(i.date||'')}</div>
+          <div class="mono" style="font-weight:600;margin-top:6px">${money(i.total||0)}</div>
+          <div style="margin-top:4px">${where}</div>
+        </div>
+      </div>
+      <div style="margin-top:12px;font-size:12.5px;line-height:1.8">
+        是同一笔的话就删掉订单（进订单回收站，以后导入也不会再进来）；<br>
+        不是同一笔就保留订单，并记住这一对，下次不再问。
+      </div>`;
+  } else {
+    main = `<div style="text-align:center;padding:22px 0 8px">
+      <div style="font-size:15px;font-weight:600">${total ? '这一轮核对完了' : '没有发现金额完全一致的重复'}</div>
+      <div class="muted" style="font-size:12px;margin-top:8px;line-height:1.9">
+        待开票订单 ${c.open_orders||0} 单 · 已用发票 ${c.used_invoices||0} 张，其中 <b>${c.orphans||0}</b> 张没有对应订单<br>
+        已确认记录 ${rec.decisions.length} 条（不会再问）
+      </div></div>`;
+  }
+  const dec = rec.decisions || [];
+  const decHtml = dec.length ? `<details style="margin-top:14px;border-top:1px solid var(--line);padding-top:10px">
+    <summary style="cursor:pointer;font-size:12px">已确认 ${dec.length} 条（点开可撤销）</summary>
+    <table style="margin-top:8px"><thead><tr><th>订单</th><th>发票号</th><th>处理</th><th>时间</th><th></th></tr></thead>
+    <tbody>${dec.map(d=>`<tr>
+      <td style="font-size:11.5px">${esc(d.label||d.order_key)}</td>
+      <td class="mono" style="font-size:11px">${esc(d.invoice_no||'')}</td>
+      <td>${d.action==='trash' ? '<span class="chip c-amber">已报过·删订单</span>' : '<span class="chip c-gray">不是同一笔</span>'}</td>
+      <td class="mono muted" style="font-size:11px">${esc(d.created_at||'')}</td>
+      <td><button class="btn sm" onclick="recUndo(${d.id})">撤销</button></td></tr>`).join('')}
+    </tbody></table></details>` : '';
+  openModal(`<div class="mh">重复核对</div><div class="mb">${main}${decHtml}</div>
+    <div class="mf">
+      ${rec.idx < total ? `
+        <button class="btn" onclick="recLater()">稍后再说</button>
+        <button class="btn danger" onclick="recDecide('trash')">是同一笔，删掉订单</button>
+        <button class="btn primary" onclick="recDecide('keep')">不是同一笔，保留</button>`
+      : `<button class="btn" onclick="openSettings()">返回设置</button>
+         <button class="btn primary" onclick="openReconcile()">重新扫描</button>`}
+    </div>`);
+}
+async function recDecide(action){
+  const rec = S.rec; const it = rec && rec.items[rec.idx];
+  if(!it) return;
+  busy(action === 'trash' ? '正在删除订单…' : '正在记录…');
+  try{
+    const r = await api('/api/reconcile/decide',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({order_id:it.order.id, invoice_id:it.invoice.id, action})});
+    if(!r.ok){ toast(r.error||'失败'); return; }
+    const o = it.order;
+    rec.decisions.unshift({order_key:it.order_key, invoice_no:it.invoice.no, action,
+      label:(o.shop||'') + ' · ' + (o.item||'').slice(0,40), created_at:'刚刚'});
+    rec.idx++;
+    renderReconcile();
+    toast(action === 'trash' ? '订单已移入回收站，并记住不再问' : '已记录，这一对不再问');
+  } finally { idle(); }
+}
+function recLater(){ if(S.rec) { S.rec.idx++; renderReconcile(); } }
+async function recUndo(id){
+  busy('正在撤销…');
+  try{
+    const r = await api('/api/reconcile/decisions/' + id + '/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    if(!r.ok){ toast(r.error||'撤销失败'); return; }
+    await openReconcile();
+    toast('已撤销这条记录');
+  } finally { idle(); }
+}
+
 /* 设置 */
 function openSettings(){
   openModal(`<div class="mh">设置</div><div class="mb">
@@ -2420,6 +2524,14 @@ function openSettings(){
     <div class="field"><label>资产备注前缀</label>
       <input id="sAssetPrefix" value="${esc(S.settings.asset_prefix||'苑')}" placeholder="苑">
       <div class="muted" style="font-size:11px;margin-top:4px">资产登记那一步的备注 = 前缀 + 日期 + 批次序号，例如 苑20261130-1</div></div>
+    <div class="field" style="border-top:1px solid var(--line);padding-top:14px">
+      <label>重复核对</label>
+      <div class="muted" style="font-size:11.5px;line-height:1.8">
+        已经报过的发票要是没了对应订单，重新导入订单会多出一条。<br>
+        扫描「待开票订单」和「已用发票」金额完全一致的，你逐条确认，确认结果会记住，下次不再问。
+      </div>
+      <button class="btn primary" style="margin-top:8px" onclick="openReconcile()">扫描并核对</button>
+    </div>
     <div class="field" style="border-top:1px solid var(--line);padding-top:14px">
       <label>程序更新</label>
       <div class="muted" style="font-size:11.5px;margin-bottom:6px">当前版本 v${esc(S.version||'')}</div>
@@ -2530,6 +2642,7 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
+
 
 
 

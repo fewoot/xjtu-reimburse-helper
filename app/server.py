@@ -320,6 +320,54 @@ def trash_order(conn, oid):
     return row
 
 
+def _order_total(o):
+    return round((o["paid"] or 0) + (o["freight"] or 0) + (o["adj"] or 0), 2)
+
+
+def _order_key(o):
+    no = (o["order_no"] or "").strip()
+    return no if no else "id:%d" % o["id"]
+
+
+def _invoice_has_valid_order(conn, inv, valid_ids):
+    try:
+        for lid in invoice_order_ids(conn, inv["id"]):
+            if lid in valid_ids:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def reconcile_scan(conn):
+    """待开票订单 vs 已用发票（已匹配/已入批），金额完全一致的列出来。"""
+    orders = conn.execute("SELECT * FROM order_lines WHERE state IN ('open','partial') ORDER BY id DESC").fetchall()
+    invs = conn.execute(
+        "SELECT i.*, b.status AS b_status, b.date AS b_date FROM invoices i "
+        "LEFT JOIN batches b ON b.id = i.batch_id "
+        "WHERE i.state IN ('matched','batched') ORDER BY i.id DESC").fetchall()
+    valid = {r["id"] for r in conn.execute("SELECT id FROM order_lines")}
+    decided = {(r["order_key"], r["invoice_no"]) for r in
+               conn.execute("SELECT order_key, invoice_no FROM reconcile_decisions")}
+    orphans = [i for i in invs if not _invoice_has_valid_order(conn, i, valid)]
+    by_total = {}
+    for i in orphans:
+        by_total.setdefault(round(i["total"] or 0, 2), []).append(i)
+    items = []
+    for o in orders:
+        key = _order_key(o)
+        total = _order_total(o)
+        for i in by_total.get(total, []):
+            if (key, i["no"]) in decided:
+                continue
+            items.append({"order": dict(o), "invoice": dict(i), "order_key": key})
+    decisions = [dict(r) for r in conn.execute("SELECT * FROM reconcile_decisions ORDER BY id DESC")]
+    return {"ok": True, "items": items, "decisions": decisions,
+            "counts": {"open_orders": len(orders), "used_invoices": len(invs),
+                       "orphans": len(orphans), "candidates": len(items),
+                       "decided": len(decisions)}}
+
+
 def cleanup_old_orders(conn, cutoff):
     """把待开票里日期 <= cutoff 的旧订单删掉（已配票/已进批次的不动）。"""
     cutoff = (cutoff or "").strip()
@@ -740,6 +788,8 @@ class Handler(BaseHTTPRequestHandler):
                     "last_check": _setting(conn, "update_last_check", ""),
                 })
 
+            if path == "/api/reconcile/scan":
+                return self._json(reconcile_scan(conn))
             if path == "/api/orders/trash":
                 rows = conn.execute("SELECT * FROM order_trash ORDER BY id DESC").fetchall()
                 return self._json({"ok": True, "items": [dict(r) for r in rows]})
@@ -1077,7 +1127,10 @@ class Handler(BaseHTTPRequestHandler):
                 elif act == "restore":
                     conn.execute("UPDATE order_lines SET state='open' WHERE id=?", (oid,))
                 elif act == "delete":
-                    conn.execute("UPDATE invoices SET order_line_id=NULL, state='new' WHERE order_line_id=?", (oid,))
+                    conn.execute("DELETE FROM invoice_orders WHERE order_line_id=?", (oid,))
+                    conn.execute("UPDATE invoices SET order_line_id=NULL,"
+                                 " state=CASE WHEN batch_id IS NOT NULL THEN state ELSE 'new' END"
+                                 " WHERE order_line_id=?", (oid,))
                     trash_order(conn, oid)
                 conn.commit()
                 db.log_event(conn, "order_" + act, {"id": oid})
@@ -1246,6 +1299,36 @@ class Handler(BaseHTTPRequestHandler):
                     conn.commit()
                     return self._json({"ok": True})
 
+            if path == "/api/reconcile/decide":
+                data = self._payload()
+                try:
+                    oid = int(data.get("order_id") or 0)
+                    iid = int(data.get("invoice_id") or 0)
+                except Exception:
+                    return self._json({"ok": False, "error": "参数不对"})
+                action = data.get("action")
+                order = conn.execute("SELECT * FROM order_lines WHERE id=?", (oid,)).fetchone()
+                inv = conn.execute("SELECT * FROM invoices WHERE id=?", (iid,)).fetchone()
+                if not order or not inv:
+                    return self._json({"ok": False, "error": "订单或发票不存在了"})
+                if action not in ("keep", "trash"):
+                    return self._json({"ok": False, "error": "动作不对"})
+                key = _order_key(order)
+                label = "%s · %s" % ((order["shop"] or "").strip(), (order["item"] or "").strip()[:40])
+                if action == "trash":
+                    trash_order(conn, oid)
+                conn.execute(
+                    "INSERT OR REPLACE INTO reconcile_decisions(order_key,invoice_no,action,label,created_at)"
+                    " VALUES(?,?,?,?,?)",
+                    (key, inv["no"], action, label, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                conn.commit()
+                db.log_event(conn, "reconcile_" + action, {"order": key, "invoice": inv["no"]})
+                return self._json({"ok": True})
+            m = re.match(r"^/api/reconcile/decisions/(\d+)/delete$", path)
+            if m:
+                conn.execute("DELETE FROM reconcile_decisions WHERE id=?", (int(m.group(1)),))
+                conn.commit()
+                return self._json({"ok": True})
             if path == "/api/orders/trash/clear":
                 n = conn.execute("SELECT COUNT(*) c FROM order_trash").fetchone()["c"]
                 conn.execute("DELETE FROM order_trash")

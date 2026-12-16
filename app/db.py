@@ -74,6 +74,12 @@ CREATE TABLE IF NOT EXISTS order_trash(
 );
 CREATE INDEX IF NOT EXISTS idx_ot_order ON order_trash(order_no);
 
+CREATE TABLE IF NOT EXISTS reconcile_decisions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_key TEXT, invoice_no TEXT, action TEXT, label TEXT DEFAULT '', created_at TEXT,
+  UNIQUE(order_key, invoice_no)
+);
+
 CREATE TABLE IF NOT EXISTS invoices(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   no TEXT UNIQUE, date TEXT, buyer TEXT, buyer_tax TEXT, seller TEXT, seller_tax TEXT,
