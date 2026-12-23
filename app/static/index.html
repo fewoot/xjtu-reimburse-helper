@@ -214,7 +214,7 @@
   #updBanner .btn.sm{background:#1f2937;border-color:#374151;color:#f9fafb;}
   #updBanner .btn.primary{background:var(--primary);border-color:var(--primary);}
   .tablewrap{overflow-x:auto;margin:0 -2px;}
-  .orders-tb{min-width:1150px;}
+  .orders-tb{min-width:1220px;}
   .orders-tb th,.orders-tb td{padding:8px 7px;}
   .orders-tb th{white-space:normal;line-height:1.35;}
   .orders-tb .nowrap{white-space:nowrap;}
@@ -272,7 +272,7 @@
         <img src="icon.png" alt="" onerror="document.getElementById('logo').classList.add('nofile');this.remove();">
         <span class="fb">交大</span>
       </div>
-      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.6 · 报销辅助软件</span></div>
+      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.7 · 报销辅助软件</span></div>
     </div>
 
     <div class="flow">
@@ -319,7 +319,7 @@
       <button class="setbtn" onclick="openSettings()"><span>⚙</span>设置</button>
     </div>
     <div class="side-foot"><span class="dot"></span>本地运行 · 数据不上传
-      <div class="credit">此软件由 YKL 设计制作<br>最后更新 2026年12月16日</div></div>
+      <div class="credit">此软件由 YKL 设计制作<br>最后更新 2026年12月23日</div></div>
   </aside>
 
   <main class="main">
@@ -582,7 +582,7 @@ function vOrders(){
       <th style="width:104px">店铺</th><th>商品</th>
       <th class="num" style="width:88px">合计</th><th class="num" style="width:80px">发票款差价</th>
       <th class="num" style="width:80px">发票款项</th><th style="width:92px">导入批次</th>
-      <th style="width:110px">备注</th><th style="width:186px">操作</th></tr></thead>
+      <th style="width:110px">备注</th><th style="width:246px">操作</th></tr></thead>
       <tbody>${list.length? list.map(o=>{
         const total=(o.paid||0)+(o.freight||0)+(o.adj||0);
         const sel=S.selOrders.has(o.id);
@@ -593,7 +593,6 @@ function vOrders(){
         <td class="mono nowrap">${esc((o.order_time||'').slice(5,10))}</td>
         <td style="font-size:12px">${esc(o.shop)}</td>
         <td><div class="prod" title="${esc(itemTitle(o))}">${esc(o.item)}
-            ${o.link?`<a class="lnk" href="${esc(o.link)}" target="_blank" rel="noopener">商品页</a>`:''}
             <div class="sp">${esc(o.spec)} · ${o.qty} 件</div></div></td>
         <td class="num mono nowrap" style="font-weight:600">${money(total)}</td>
         <td class="num"><input class="notein" style="width:66px;text-align:right" placeholder="0"
@@ -607,7 +606,7 @@ function vOrders(){
         <td class="mono muted nowrap" style="font-size:11px" title="${esc(o.import_batch||'')}">${esc(shortBatch(o.import_batch))}</td>
         <td><input class="notein" style="width:100%" placeholder="点这里写备注" value="${esc(o.note||'')}"
              onchange="saveNote(${o.id}, this.value)"></td>
-        <td class="nowrap"><button class="btn sm" onclick="showInvoiceInfo('${esc(o.order_no)}')">此订单开票</button>
+        <td class="nowrap">${o.link?`<a class="btn sm" href="${esc(o.link)}" target="_blank" rel="noopener">商品页</a>`:''}<button class="btn sm" onclick="showInvoiceInfo('${esc(o.order_no)}')">此订单开票</button>
           <button class="btn sm" onclick="orderAction(${o.id},'void')">无法报销</button>
           <button class="btn sm danger" onclick="orderAction(${o.id},'delete')">删除</button></td>
       </tr>`;}).join('') : '<tr><td colspan="12" class="empty">没有待开票的订单，先导入一份导出文件</td></tr>'}</tbody></table></div>
@@ -2642,6 +2641,7 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
+
 
 
 
