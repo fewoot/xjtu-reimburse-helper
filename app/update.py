@@ -10,7 +10,7 @@ import sys
 import time
 import urllib.request
 
-APP_VERSION = "0.4.7"
+APP_VERSION = "0.4.8"
 GITHUB_API = "https://api.github.com/repos/%s/releases/latest"
 UA = {"User-Agent": "xjtu-reimburse-helper", "Accept": "application/vnd.github+json"}
 
@@ -97,12 +97,22 @@ def check(repo, timeout=8, proxy=""):
 
     tag = data.get("tag_name") or data.get("name") or ""
     assets = [a for a in (data.get("assets") or []) if str(a.get("name", "")).lower().endswith(".zip")]
+    frozen = bool(getattr(sys, "frozen", False))
     asset = None
     for a in assets:
-        n = a["name"].lower()
-        if "xjtu" in n or "helper" in n:
+        n = str(a.get("name", "")).lower()
+        if frozen and ("win64" in n or "exe" in n) and "src" not in n:
             asset = a
             break
+        if (not frozen) and ("src" in n or "source" in n):
+            asset = a
+            break
+    if asset is None:
+        for a in assets:
+            n = a["name"].lower()
+            if "xjtu" in n or "helper" in n:
+                asset = a
+                break
     if asset is None and assets:
         asset = assets[0]
 
@@ -144,6 +154,10 @@ def read_pending(work):
     try:
         with open(meta, "r", encoding="utf-8") as f:
             info = json.load(f)
+        if not is_newer(info.get("latest", "")):
+            # 已经比当前版本旧或一样：不要提示安装
+            clear_pending(work)
+            return None
         return info
     except Exception:
         return None
@@ -176,10 +190,110 @@ def download(info, work, timeout=120, proxy=""):
     return saved
 
 
+PS_EXE_UPDATER = r"""$ErrorActionPreference = 'Stop'
+$pid0 = __PID__
+$app = __APP__
+$zip = __ZIP__
+$exeName = __EXE__
+$log = __LOG__
+function Write-Log([string]$m) {
+  try { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) -Encoding UTF8 } catch {}
+}
+Write-Log ('更新器启动，等待旧进程 ' + $pid0 + ' 退出')
+$tmp = Join-Path $env:TEMP ('reimb_upd_' + [guid]::NewGuid().ToString('N'))
+$backup = Join-Path $app ('工作区\08_数据\更新备份_' + (Get-Date -Format 'yyyyMMdd_HHmmss'))
+$curExe = Join-Path $app $exeName
+$curInt = Join-Path $app '_internal'
+try {
+  $deadline = (Get-Date).AddSeconds(90)
+  while ($true) {
+    $p = Get-Process -Id $pid0 -ErrorAction SilentlyContinue
+    if (-not $p -or (Get-Date) -gt $deadline) { break }
+    Start-Sleep -Milliseconds 400
+  }
+  Write-Log '旧进程已退出，开始解压更新包'
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp)
+  $cand = Get-ChildItem -LiteralPath $tmp -Recurse -Filter *.exe -ErrorAction SilentlyContinue |
+          Where-Object { $_.Directory.Name -notlike '_internal' } | Select-Object -First 1
+  if (-not $cand) { throw '压缩包里找不到 exe' }
+  $src = $cand.Directory.FullName
+  if (-not (Test-Path -LiteralPath (Join-Path $src '_internal'))) { throw '压缩包里缺少 _internal 文件夹' }
+  New-Item -ItemType Directory -Path $backup -Force | Out-Null
+  if (Test-Path -LiteralPath $curExe) { Move-Item -LiteralPath $curExe -Destination (Join-Path $backup $exeName) -Force }
+  if (Test-Path -LiteralPath $curInt) { Move-Item -LiteralPath $curInt -Destination (Join-Path $backup '_internal') -Force }
+  Copy-Item -LiteralPath $cand.FullName -Destination $curExe -Force
+  Copy-Item -LiteralPath (Join-Path $src '_internal') -Destination $curInt -Recurse -Force
+  if (Test-Path -LiteralPath (Join-Path $src '使用说明.txt')) {
+    Copy-Item -LiteralPath (Join-Path $src '使用说明.txt') -Destination (Join-Path $app '使用说明.txt') -Force
+  }
+  Write-Log ('已备份旧版本到 ' + $backup)
+  Write-Log '已替换为新版本'
+  try {
+    Remove-Item -LiteralPath (Join-Path $app '工作区\08_数据\更新\package.zip') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $app '工作区\08_数据\更新\pending.json') -Force -ErrorAction SilentlyContinue
+  } catch {}
+} catch {
+  Write-Log ('更新失败: ' + $_.Exception.Message)
+  try {
+    if (Test-Path -LiteralPath (Join-Path $backup $exeName)) { Copy-Item -LiteralPath (Join-Path $backup $exeName) -Destination $curExe -Force }
+    if (Test-Path -LiteralPath (Join-Path $backup '_internal')) {
+      if (Test-Path -LiteralPath $curInt) { Remove-Item -LiteralPath $curInt -Recurse -Force }
+      Copy-Item -LiteralPath (Join-Path $backup '_internal') -Destination $curInt -Recurse -Force
+    }
+    Write-Log '已还原旧版本'
+  } catch { Write-Log ('还原失败: ' + $_.Exception.Message) }
+}
+try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+try {
+  Write-Log '重新启动程序'
+  $env:REIMB_PORT = '__PORT__'
+  $np = Start-Process -FilePath $curExe -WorkingDirectory $app -PassThru
+  Write-Log ('已启动新进程 pid=' + $np.Id)
+  Start-Sleep -Seconds 4
+  try { $np.Refresh() } catch {}
+  if ($np.HasExited) { Write-Log ('新进程启动后退出，退出码=' + $np.ExitCode) } else { Write-Log '新进程正在运行' }
+} catch { Write-Log ('启动失败: ' + $_.Exception.Message) }
+"""
+
+
+def _ps_quote(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def _spawn_exe_updater(app_root, port):
+    """exe 版：写一个 PowerShell 更新脚本，脱离启动，等本进程退出后解压覆盖并重启。"""
+    work = os.path.join(app_root, "工作区")
+    pkg = pending_paths(work)[2]
+    if not os.path.isfile(pkg):
+        raise RuntimeError("找不到已下载的更新包")
+    tmp_dir = os.path.join(pending_dir(work), "run")
+    os.makedirs(tmp_dir, exist_ok=True)
+    ps1 = os.path.join(tmp_dir, "update_exe.ps1")
+    log = os.path.join(work, "09_日志", "更新.log")
+    script = (PS_EXE_UPDATER
+              .replace("__PID__", str(os.getpid()))
+              .replace("__APP__", _ps_quote(app_root))
+              .replace("__ZIP__", _ps_quote(pkg))
+              .replace("__EXE__", _ps_quote(os.path.basename(sys.executable)))
+              .replace("__LOG__", _ps_quote(log))
+              .replace("__PORT__", str(port)))
+    with open(ps1, "w", encoding="utf-8-sig") as f:
+        f.write(script)
+    flags = 0
+    if os.name == "nt":
+        # 注意：不能加 DETACHED_PROCESS，否则 PowerShell 会直接退出、脚本不执行
+        flags = 0x00000200 | 0x08000000  # NEW_GROUP | NO_WINDOW
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                      "-WindowStyle", "Hidden", "-File", ps1],
+                     cwd=app_root, close_fds=True, creationflags=flags,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def spawn_updater(app_root, port):
     """把 _updater.py 复制到临时目录后脱离启动，等本进程退出再替换文件。"""
     if getattr(sys, "frozen", False):
-        raise RuntimeError("exe 版请到发布页下载最新压缩包，解压覆盖即可")
+        return _spawn_exe_updater(app_root, port)
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_updater.py")
     tmp_dir = os.path.join(pending_dir(os.path.join(app_root, "工作区")), "run")
     os.makedirs(tmp_dir, exist_ok=True)
@@ -198,6 +312,10 @@ def spawn_updater(app_root, port):
     subprocess.Popen([exe, dst, str(os.getpid()), app_root, str(port)],
                      cwd=app_root, close_fds=True, creationflags=flags,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+
+
 
 
 

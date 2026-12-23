@@ -130,6 +130,8 @@
   tbody td{padding:9px 12px;border-bottom:1px solid var(--line2);vertical-align:middle;}
   tbody tr:hover{background:var(--hover);}
   tbody tr.sel{background:var(--primary-soft);}
+.orders-tb tbody tr.focus{background:var(--primary-soft);box-shadow:inset 4px 0 0 var(--primary);}
+.orders-tb tbody tr.focus:hover{background:var(--primary-soft);}
   tbody tr.clickable{cursor:pointer;}
   td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;}
   .ck{width:18px;height:18px;cursor:pointer;accent-color:var(--primary);vertical-align:middle;}
@@ -272,7 +274,7 @@
         <img src="icon.png" alt="" onerror="document.getElementById('logo').classList.add('nofile');this.remove();">
         <span class="fb">交大</span>
       </div>
-      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.7 · 报销辅助软件</span></div>
+      <div class="txt"><b>YKL西交报销助手</b><span id="verChip">v0.4.8 · 报销辅助软件</span></div>
     </div>
 
     <div class="flow">
@@ -354,7 +356,7 @@ const S = {
   view:'home', counts:{}, settings:{}, root:'', work:'', dirs:{}, arrivedTotal:0, arrivedPay:0,
   orders:[], invoices:[], batches:[], arrived:[], stats:[], unreimb:[],
   curBatch:null, batch:null, lastBatch:null, selected:new Set(), selInbox:new Set(), selOrders:new Set(),
-  statSort:'date', pending:null,
+  statSort:'date', pending:null, orderFocus:0,
   orderSort:'amount', invSort:'amount', matchSort:'amount'
 };
 const ACCENTS={
@@ -430,6 +432,7 @@ async function bootstrap(){
   S.counts = st.counts; S.settings = st.settings; S.root = st.root; S.work = st.work;
   S.dirs = st.dirs || {}; S.arrivedTotal = st.arrived_total; S.arrivedPay = st.arrived_pay || 0;
   S.version = st.version || '';
+  try { S.orderFocus = Number(localStorage.getItem('orderFocus') || 0) || 0; } catch(e) { S.orderFocus = 0; }
   const vc = document.getElementById('verChip');
   if(vc && S.version) vc.textContent = 'v' + S.version + ' · 报销辅助软件';
   applySorts(st.settings);
@@ -467,6 +470,9 @@ async function go(view){
                          S.orders=(await api('/api/orders?filter=nobill')).items; }
   if (view==='stats') S.stats=(await api('/api/stats')).items;
   render();
+  if (view==='orders' && S.orderFocus){
+    setTimeout(()=>{ const el=document.querySelector('#content tr.focus'); if(el) el.scrollIntoView({block:'center'}); }, 60);
+  }
 }
 
 function render(){
@@ -543,6 +549,14 @@ function shortBatch(s){
   return t.replace(/:(\d{2})$/, '');                // 去掉秒
 }
 
+function focusOrder(ev, id){
+  const t = ev.target;
+  if(t && t.closest && t.closest('button,a,input,select,textarea,label')) return;
+  S.orderFocus = id;
+  try { localStorage.setItem('orderFocus', String(id)); } catch(e) {}
+  document.querySelectorAll('#content tr.focus').forEach(tr=>tr.classList.remove('focus'));
+  if(ev.currentTarget) ev.currentTarget.classList.add('focus');
+}
 function vOrders(){
   const allSel = S.orders.length && S.orders.every(o=>S.selOrders.has(o.id));
   const list = S.orders.slice().sort((a,b)=>{
@@ -586,7 +600,7 @@ function vOrders(){
       <tbody>${list.length? list.map(o=>{
         const total=(o.paid||0)+(o.freight||0)+(o.adj||0);
         const sel=S.selOrders.has(o.id);
-        return `<tr class="${sel?'sel':''}">
+        return `<tr class="${sel?'sel':''}${S.orderFocus===o.id?' focus':''}" onclick="focusOrder(event,${o.id})">
         <td><input class="ck" type="checkbox" ${sel?'checked':''} onchange="toggleOrderSel(${o.id},this.checked)"></td>
         <td><span class="chip ${o.platform==='淘宝'?'c-amber':o.platform==='京东'?'c-red':'c-gray'}">${esc(o.platform)}</span></td>
         <td class="mono nowrap" style="font-size:11px">${esc(o.order_no)}</td>
@@ -1885,7 +1899,7 @@ async function waitRestart(){
     }catch(e){}
   }
   document.body.innerHTML = '<div style="display:flex;height:100vh;align-items:center;justify-content:center;' +
-    'color:#6b7280;font-size:14px;text-align:center;line-height:2">更新完成，但页面没能自动回来。<br>请关闭本页，重新双击「启动.vbs」。</div>';
+    'color:#6b7280;font-size:14px;text-align:center;line-height:2">更新完成，但页面没能自动回来。<br>请关闭本页，重新打开程序（exe 版双击 YKL西交报销助手.exe，源码版双击 启动.vbs）。</div>';
 }
 
 function openSys(kind){
@@ -1941,7 +1955,17 @@ function showInvoiceInfo(orderNo){
     <div class="mf"><button class="btn" onclick="closeModal()">关闭</button>
       <button class="btn" onclick="saveInvoiceInfo()">保存信息</button>
       <button class="btn primary" onclick="copyInvoiceInfo()">复制全部</button></div>`);
-  setTimeout(()=>{ const t=document.getElementById('invInfo'); if(t) t.scrollTop=0; }, 40);
+  setTimeout(()=>{
+    const t=document.getElementById('invInfo'); if(t) t.scrollTop=0;
+    if(orderNo){
+      const text = invoiceInfoText(orderNo);
+      const done = ()=>toast('已复制开票信息（含订单号），直接粘贴给商家');
+      const fallback = ()=>{ try{ if(t){ t.focus(); t.select(); document.execCommand('copy'); } done(); }catch(e){} };
+      if(navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(text).then(done).catch(fallback);
+      } else fallback();
+    }
+  }, 40);
 }
 async function saveInvoiceInfo(){
   const set = {};
@@ -2641,6 +2665,8 @@ window.addEventListener('beforeunload', ()=>{
 </script>
 </body>
 </html>
+
+
 
 
 

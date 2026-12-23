@@ -109,6 +109,15 @@ xjtu-reimburse-helper/
 
 替换范围只有 `app/` 和启动器，`工作区/` 里的订单、发票、批次完全不动；旧版本会备份到 `工作区/08_数据/更新备份_<时间>/`。
 
+Windows 免安装版（exe）也支持同样的流程：下载 `win64` 压缩包后，用 PowerShell 脚本在本进程退出后解压覆盖 `exe` 和 `_internal` 并重启，不需要 Python。
+
+发布 Release 请上传两个附件（名字里带 `win64` / `src`，程序按这个挑）：
+
+- `YKL西交报销助手_<版本>_win64.zip` —— exe 版更新包
+- `xjtu-reimburse-helper-src.zip` —— 源码版更新包
+
+下载好的包如果版本不高于当前版本，会自动清掉，不再提示安装。
+
 ### 发布新版本时
 
 1. 改 `app/update.py` 里的 `APP_VERSION`（例如 `0.4.0`）
